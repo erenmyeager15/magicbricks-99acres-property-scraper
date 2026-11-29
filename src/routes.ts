@@ -62,12 +62,22 @@ const actorRuntime: PropertyScrapeRuntime = {
     wait: delay,
 };
 
+async function saveRunSummary(runtime: PropertyScrapeRuntime, value: unknown, failure?: PropertyFailureError): Promise<void> {
+    try { await runtime.setValue('RUN_SUMMARY', value); }
+    catch (error) {
+        if (!failure) throw error;
+        log.warning('Run summary could not be saved. Original failure retained.', {
+            category: failure.info.category, httpStatus: failure.info.httpStatus,
+        });
+    }
+}
+
 export async function scrapeProperties(rawInput: ActorInput, runtime: PropertyScrapeRuntime = actorRuntime): Promise<void> {
     let input: NormalizedInput;
     try { input = normalizeInput(rawInput); }
     catch (error) {
         const failure = propertyFailure(error, 'INPUT_INVALID');
-        await runtime.setValue('RUN_SUMMARY', preflightFailureSummary('INPUT_INVALID', failure.info));
+        await saveRunSummary(runtime, preflightFailureSummary('INPUT_INVALID', failure.info), failure);
         throw failure;
     }
     const configuredSources = resolveSources(input.source);
@@ -98,14 +108,15 @@ export async function scrapeProperties(rawInput: ActorInput, runtime: PropertySc
         }
         catch (error) {
             const failure = propertyFailure(error, 'PROXY_CONFIGURATION');
-            await runtime.setValue('RUN_SUMMARY', {
+            await saveRunSummary(runtime, {
                 ...preflightFailureSummary('PROXY_CONFIGURATION_FAILURE', failure.info, sources),
                 connection: {
                     requested: requestedConnection, effective: 'not-established',
                     directFallbackUsed: false, directFallbackSucceeded: null, directFallbackReason: null,
                 },
-            });
-            await runtime.setStatus(failure.message);
+            }, failure);
+            try { await runtime.setStatus(failure.message); }
+            catch { log.warning('Proxy failure status could not be updated.', { category: failure.info.category }); }
             throw failure;
         }
     }
@@ -326,7 +337,7 @@ export async function scrapeProperties(rawInput: ActorInput, runtime: PropertySc
                             ? 'SEARCH_EXHAUSTED' : 'PAGE_LIMIT',
         boundedSample: true,
     };
-    await runtime.setValue('RUN_SUMMARY', coverage);
+    await saveRunSummary(runtime, coverage, terminalFailure ?? undefined);
     if (fatalBillingError) throw fatalBillingError;
     if (fatalProxyError) throw fatalProxyError;
     // An empty successful search cannot prove that another failed search was
@@ -1289,19 +1300,21 @@ function collectLdObjects(html: string): AnyObject[] {
     let match: RegExpExecArray | null;
 
     while ((match = scriptRe.exec(html)) !== null) {
-        const rawJson = decodeHtml(match[1].trim());
+        const rawJson = match[1].trim();
         if (!rawJson) continue;
-
-        try {
-            const parsed = JSON.parse(rawJson) as unknown;
-            flattenLd(parsed, output);
-        } catch {
-            const cleaned = rawJson.replace(/,\s*}/g, '}').replace(/,\s*]/g, ']');
+        const decoded = decodeHtml(rawJson);
+        const variants = new Set([
+            rawJson, rawJson.replace(/,\s*([}\]])/g, '$1'),
+            decoded, decoded.replace(/,\s*([}\]])/g, '$1'),
+        ]);
+        for (const candidate of variants) {
             try {
-                const parsed = JSON.parse(cleaned) as unknown;
+                // Decode string values after parsing so an encoded quote stays inside its JSON string.
+                const parsed = JSON.parse(candidate, (_key, value: unknown) => typeof value === 'string' ? decodeHtml(value) : value) as unknown;
                 flattenLd(parsed, output);
+                break;
             } catch {
-                // Ignore malformed structured-data blocks and continue with the next script.
+                // Try the legacy encoded/trailing-comma formats before skipping this block.
             }
         }
     }

@@ -467,6 +467,57 @@ test('output billing errors keep their failure category and save safe truthful d
     assert.equal(check.counts().monitorCalls, 0);
 });
 
+test('a plot name containing an encoded quote survives the complete collection path', async () => {
+    const path = '/residential-land-in-hyderabad-spid-P12345';
+    const html = '<script type="application/ld+json">' + JSON.stringify({
+        '@type': 'ItemList', itemListElement: [[{ name: 'Plot &quot;North&quot;', url: path }]],
+    }) + '</script><script>window.__initialData__ = ' + JSON.stringify({ search: { properties: [{
+        PD_URL: path, PREFERENCE: 'S', MIN_PRICE: 2_400_000, PROPERTY_TYPE: 'Residential Land',
+        SUPER_AREA: 200, SUPERAREA_UNIT: 'sq.yards',
+    }] } }) + ';</script>';
+    const check = harness([html]);
+    await scrapeProperties({ maxResults: 1, searchUrls: [
+        'https://www.99acres.com/residential-land-plots-for-sale-in-hyderabad-ffid',
+    ] }, check.runtime);
+    assert.equal(check.rows.length, 1);
+    assert.equal(check.rows[0].title, 'Plot "North"');
+    assert.equal(check.rows[0].price, 2_400_000);
+    assert.equal(check.rows[0].propertyUrl, 'https://www.99acres.com' + path);
+    assert.equal(check.summary().failedPages, 0);
+    assert.equal(check.summary().requestAttempts, 1);
+    assert.equal(check.counts().recoveries, 0);
+});
+
+for (const phase of ['input', 'proxy', 'source', 'billing'] as const) {
+    test(`a summary write outage preserves the original ${phase} failure`, async () => {
+        const check = harness(phase === 'billing' ? [listings([1])] : []);
+        const expected = phase === 'input' ? 'INPUT_INVALID'
+            : phase === 'proxy' ? 'PROXY_CONFIGURATION'
+                : phase === 'source' ? 'SOURCE_HTTP' : 'OUTPUT_BILLING_FAILURE';
+        const writeAttempts: string[] = [];
+        check.runtime.setValue = async key => { writeAttempts.push(key); throw new Error('private summary storage error'); };
+        if (phase === 'proxy') {
+            check.runtime.createProxy = async () => { throw new Error('private proxy failure'); };
+            check.runtime.setStatus = async () => { throw new Error('private status update error'); };
+        }
+        if (phase === 'source') check.runtime.fetchPage = async () => {
+            throw new PropertyFailureError({ category: 'SOURCE_HTTP', message: 'HTTP 403', httpStatus: 403, attempts: 1 });
+        };
+        if (phase === 'billing') check.runtime.pushRecord = async () => { throw new Error('private billing error'); };
+        const input = phase === 'input' ? { cities: [123] } as never : {};
+        await assert.rejects(scrapeProperties(input, check.runtime), error => {
+            assert.ok(error instanceof PropertyFailureError);
+            assert.equal(error.info.category, expected);
+            if (phase === 'source') assert.equal(error.info.httpStatus, 403);
+            assert.doesNotMatch(error.message, /private/);
+            return true;
+        });
+        assert.deepEqual(writeAttempts, ['RUN_SUMMARY']);
+        assert.equal(check.rows.length, 0);
+        assert.equal(check.counts().monitorCalls, 0);
+    });
+}
+
 test('monitor failure preserves delivered rows but is never reported as a successful baseline', async () => {
     const check = harness([listings([1])]);
     check.runtime.saveMonitor = async () => { throw new PropertyMonitorError('CSV export unavailable', false); };

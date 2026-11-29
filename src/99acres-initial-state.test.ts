@@ -96,6 +96,28 @@ test('an off-site structured property cannot hide a real nested 99acres plot lis
     assert.equal(rows[0].price, 1_800_000);
 });
 
+test('raw, encoded and trailing-comma JSON-LD retain names and URL entities', () => {
+    const path = '/residential-land-in-test-city-spid-P91234567';
+    const entry = { name: 'Plot &quot;North&quot; &amp; Garden', url: path + '?campaign=North&amp;view=card' };
+    const states = [{ PD_URL: path, PREFERENCE: 'S', MIN_PRICE: 1_800_000, PROPERTY_TYPE: 'Residential Land' }];
+    const sale = { ...job, transactionType: 'sale' } as const;
+    const raw = listOnly([[entry]], states);
+    const encodedEntry = { ...entry, name: 'Plot North &amp; Garden' };
+    const serialized = JSON.stringify({ '@type': 'ItemList', itemListElement: [[encodedEntry]] });
+    const encoded = listOnly([[encodedEntry]], states).replace(serialized, serialized.replaceAll('"', '&quot;'));
+    const trailingComma = raw.replace(']]}', ']],}');
+    for (const html of [raw, trailingComma]) {
+        const rows = parse99Acres(html, sale);
+        assert.equal(rows.length, 1);
+        assert.equal(rows[0].title, 'Plot "North" & Garden');
+        assert.equal(rows[0].price, 1_800_000);
+        assert.equal(rows[0].propertyUrl, 'https://www.99acres.com' + path);
+    }
+    const encodedRows = parse99Acres(encoded, sale);
+    assert.equal(encodedRows.length, 1);
+    assert.equal(encodedRows[0].title, 'Plot North & Garden');
+});
+
 test('observed window initial-data frame yields a complete own property before the root/script closes', () => {
     const state = readInitial99State(first());
     assert.ok(state); assert.equal(state.kind, 'initial-data'); assert.equal(state.complete, false);
