@@ -30,6 +30,7 @@ type ProxyConfiguration = Awaited<ReturnType<typeof Actor.createProxyConfigurati
 type PageProxy = Pick<NonNullable<ProxyConfiguration>, 'newUrl'> | undefined;
 type ConnectionPath = 'recommended-residential-in' | 'direct' | 'custom-proxy';
 type ObservedConnection = ConnectionPath | 'not-established';
+const RESIDENTIAL_INDIA_PROXY = { useApifyProxy: true, apifyProxyGroups: ['RESIDENTIAL'], apifyProxyCountry: 'IN' } as const;
 type AnyObject = Record<string, unknown>;
 type StateListing = Omit<Partial<PropertyRecord>, 'area'> & {
     area?: { value: number | null; unit: string | null };
@@ -99,6 +100,10 @@ export async function scrapeProperties(rawInput: ActorInput, runtime: PropertySc
     let proxyConfiguration: PageProxy;
     const requestedConnection = connectionPath(input.proxyConfiguration);
     let effectiveConnection: ObservedConnection = 'not-established';
+    // Live 6 Dec 2026: with the proxy switched off MagicBricks answers HTTP 403.
+    // Switch once to the recommended Residential India route instead of failing.
+    let activeConnection: ConnectionPath = requestedConnection;
+    let residentialFallback: { used: boolean; reason: string | null } = { used: false, reason: null };
     if (!spendingLimitReached && requestedConnection !== 'direct') {
         try {
             proxyConfiguration = await runtime.createProxy(input.proxyConfiguration);
@@ -190,7 +195,7 @@ export async function scrapeProperties(rawInput: ActorInput, runtime: PropertySc
                     requestAttempts += 1;
                     // A retry is a fresh response, not a continuation of prior state.
                     canonical99 = null;
-                    effectiveConnection = requestedConnection;
+                    effectiveConnection = activeConnection;
                 },
             };
             await runtime.fetchPage(job.url, proxyConfiguration, fetchOptions);
@@ -269,7 +274,7 @@ export async function scrapeProperties(rawInput: ActorInput, runtime: PropertySc
             if (failure.stopRun) fatalProxyError = failure;
             searchFailures.set(searchKey, (searchFailures.get(searchKey) ?? 0) + 1);
             if (shouldStopFailedSearch(searchFailures.get(searchKey)!)
-                || (requestedConnection === 'direct' && isSourceAccessRejection(failure.info))
+                || (activeConnection === 'direct' && isSourceAccessRejection(failure.info))
                 || (job.isCustomUrl && isMissingSearchPage(failure.info.httpStatus))) {
                 exhaustedSearches.add(searchKey);
             }
@@ -279,6 +284,27 @@ export async function scrapeProperties(rawInput: ActorInput, runtime: PropertySc
                 page: job.page,
                 ...failure.info,
             });
+            if (activeConnection === 'direct' && !residentialFallback.used && processedPages === 0 && isSourceAccessRejection(failure.info)) {
+                residentialFallback = { used: true, reason: `no-proxy access rejected (HTTP ${failure.info.httpStatus ?? failure.info.category})` };
+                try {
+                    const fallbackProxy = await runtime.createProxy({ ...RESIDENTIAL_INDIA_PROXY });
+                    if (fallbackProxy) {
+                        proxyConfiguration = fallbackProxy;
+                        activeConnection = 'recommended-residential-in';
+                        failedPages -= 1;
+                        failureCategories[failure.info.category] -= 1;
+                        if (failureCategories[failure.info.category] === 0) delete failureCategories[failure.info.category];
+                        failedPageDiagnostics.pop();
+                        searchFailures.clear();
+                        exhaustedSearches.clear();
+                        jobs.splice(jobIndex + 1, 0, job);
+                        log.warning('The portal rejected access without a proxy; retrying through the recommended Residential India proxy.');
+                        continue;
+                    }
+                } catch (proxyError) {
+                    log.warning('Residential India fallback could not be configured.', { error: propertyFailure(proxyError, 'PROXY_CONFIGURATION').message });
+                }
+            }
             // A misspelt city ("Banglore") gets MagicBricks HTTP 500 / 99acres 404.
             // Only then, retry this search once under the closest known city.
             const corrected = correctedCityJobs(jobs, jobIndex, failure.info.httpStatus);
@@ -326,6 +352,8 @@ export async function scrapeProperties(rawInput: ActorInput, runtime: PropertySc
             directFallbackUsed: false,
             directFallbackSucceeded: null,
             directFallbackReason: null,
+            residentialFallbackUsed: residentialFallback.used,
+            residentialFallbackReason: residentialFallback.reason,
         },
         terminalFailure: terminalFailure?.info ?? null,
         stopReason: fatalBillingError ? 'OUTPUT_BILLING_FAILURE'

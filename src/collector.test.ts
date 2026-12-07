@@ -338,43 +338,41 @@ test('an explicitly proxy-off run still uses direct access when the portal permi
     assert.equal((check.summary().connection as { effective: string }).effective, 'direct');
 });
 
-for (const [status, body, category, advice] of [
-    [403, 'Forbidden', 'SOURCE_HTTP', /Residential India/],
-    [429, 'Too many requests', 'SOURCE_HTTP', /rate-limited.*Wait/],
-    [200, '<html>Access denied captcha</html>', 'SOURCE_BLOCKED', /Residential India/],
+for (const [status, body] of [
+    [403, 'Forbidden'],
+    [429, 'Too many requests'],
+    [200, '<html>Access denied captcha</html>'],
 ] as const) {
-    test(`direct HTTP ${status} access rejection stops that search after one request without a proxy`, async () => {
+    test(`direct HTTP ${status} access rejection retries once through Residential India`, async () => {
         const check = harness([]);
-        let attempts = 0;
+        const routes: string[] = [];
         check.runtime.fetchPage = (url, proxy, options) => {
-            assert.equal(proxy, undefined);
+            routes.push(proxy ? 'proxy' : 'direct');
             return fetchHtml(url, proxy, options, {
-                fetch: (async () => {
-                    attempts += 1;
-                    return new Response(body, { status });
-                }) as typeof fetch,
-                delay: async () => { assert.fail('unexpected retry'); },
+                fetch: (async () => (proxy ? new Response(listings([1, 2])) : new Response(body, { status }))) as typeof fetch,
+                delay: async () => { assert.fail('unexpected retry on the blocked direct route'); },
             });
         };
-        await assert.rejects(scrapeProperties({ maxResults: 50, monitorStoreName: 'direct-block',
-            proxyConfiguration: { useApifyProxy: false },
-        }, check.runtime), error => {
-            assert.ok(error instanceof PropertyFailureError);
-            assert.equal(error.info.category, category);
-            assert.equal(error.info.httpStatus, status);
-            assert.match(error.message, /connection: direct/);
-            assert.match(error.message, advice);
-            return true;
-        });
-        assert.equal(attempts, 1);
-        assert.equal(check.rows.length, 0);
-        assert.equal(check.summary().requestAttempts, 1);
-        assert.equal(check.summary().failedPages, 1);
-        assert.equal(check.counts().proxyCalls, 0);
-        assert.equal(check.counts().monitorCalls, 0);
+        await scrapeProperties({ maxResults: 2, proxyConfiguration: { useApifyProxy: false } }, check.runtime);
+        assert.deepEqual(routes.slice(0, 2), ['direct', 'proxy']);
+        assert.equal(check.rows.length, 2);
+        assert.equal(check.summary().failedPages, 0);
+        assert.equal((check.summary().connection as Record<string, unknown>).residentialFallbackUsed, true);
+        assert.equal((check.summary().connection as Record<string, unknown>).effective, 'recommended-residential-in');
     });
 }
 
+test('a blocked Residential India fallback still fails with the portal rejection', async () => {
+    const check = harness([]);
+    check.runtime.fetchPage = (url, proxy, options) => fetchHtml(url, proxy, options, {
+        fetch: (async () => new Response('Forbidden', { status: 403 })) as typeof fetch,
+        delay: async () => {},
+    });
+    await assert.rejects(scrapeProperties({ maxResults: 5, proxyConfiguration: { useApifyProxy: false } }, check.runtime),
+        error => error instanceof PropertyFailureError && error.info.httpStatus === 403);
+    assert.equal(check.rows.length, 0);
+    assert.equal((check.summary().connection as Record<string, unknown>).residentialFallbackUsed, true);
+});
 for (const [status, searchUrl] of [
     [404, 'https://www.magicbricks.com/commercial-real-estate-for-sale-in-test-city-pppfs'],
     [410, 'https://www.99acres.com/office-space-for-rent-in-test-city-ffid'],
@@ -403,6 +401,7 @@ test('legacy SDK proxy groups and country overrides are not labelled Residential
     assert.deepEqual(check.summary().connection, {
         requested: 'custom-proxy', effective: 'custom-proxy',
         directFallbackUsed: false, directFallbackSucceeded: null, directFallbackReason: null,
+        residentialFallbackUsed: false, residentialFallbackReason: null,
     });
 });
 
