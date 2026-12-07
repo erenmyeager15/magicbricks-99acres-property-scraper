@@ -342,8 +342,9 @@ for (const [status, body] of [
     [403, 'Forbidden'],
     [429, 'Too many requests'],
     [200, '<html>Access denied captcha</html>'],
+    [200, '<html><body>We are under maintenance. Please check back soon.</body></html>'],
 ] as const) {
-    test(`direct HTTP ${status} access rejection retries once through Residential India`, async () => {
+    test(`direct HTTP ${status} ${body.slice(0, 24)} rejection retries once through Residential India`, async () => {
         const check = harness([]);
         const routes: string[] = [];
         check.runtime.fetchPage = (url, proxy, options) => {

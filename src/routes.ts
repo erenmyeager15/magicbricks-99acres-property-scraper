@@ -284,7 +284,9 @@ export async function scrapeProperties(rawInput: ActorInput, runtime: PropertySc
                 page: job.page,
                 ...failure.info,
             });
-            if (activeConnection === 'direct' && !residentialFallback.used && processedPages === 0 && isSourceAccessRejection(failure.info)) {
+            // Live 6 Dec 2026: without a proxy MagicBricks also serves a fake maintenance page.
+            if (activeConnection === 'direct' && !residentialFallback.used && processedPages === 0
+                && (isSourceAccessRejection(failure.info) || failure.info.category === 'SOURCE_MAINTENANCE')) {
                 residentialFallback = { used: true, reason: `no-proxy access rejected (HTTP ${failure.info.httpStatus ?? failure.info.category})` };
                 try {
                     const fallbackProxy = await runtime.createProxy({ ...RESIDENTIAL_INDIA_PROXY });
