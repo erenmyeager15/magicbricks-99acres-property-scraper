@@ -351,7 +351,8 @@ for (const [status, body] of [
             routes.push(proxy ? 'proxy' : 'direct');
             return fetchHtml(url, proxy, options, {
                 fetch: (async () => (proxy ? new Response(listings([1, 2])) : new Response(body, { status }))) as typeof fetch,
-                delay: async () => { assert.fail('unexpected retry on the blocked direct route'); },
+                // A maintenance page is retried on the same route first; a block is not.
+                delay: async () => { if (!body.includes('maintenance')) assert.fail('unexpected retry on the blocked direct route'); },
             });
         };
         await scrapeProperties({ maxResults: 2, proxyConfiguration: { useApifyProxy: false } }, check.runtime);
