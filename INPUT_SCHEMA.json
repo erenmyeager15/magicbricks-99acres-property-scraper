@@ -29,7 +29,7 @@
     "cities": {
       "title": "Indian cities",
       "type": "array",
-      "description": "Start with one city, such as Mumbai, Bengaluru, Pune, Delhi, Chennai or Hyderabad. For MagicBricks, enter a locality as \"Locality, City\", for example \"Andheri West, Mumbai\". Common localities such as Mira Road, Whitefield or Hinjewadi also work on their own. For a PIN-code search, paste the results URL with the filter applied.",
+      "description": "Start with one city, such as Mumbai, Bengaluru, Pune, Delhi, Chennai or Hyderabad. Localities (\"Kokapet\", \"Andheri West, Mumbai\"), project names and 6-digit PIN codes also work: each entry is matched with MagicBricks' own location search. An entry that cannot be searched is skipped and named in the status message.",
       "editor": "stringList",
       "items": { "type": "string" },
       "minItems": 1,
@@ -50,7 +50,7 @@
     "searchUrls": {
       "title": "MagicBricks or 99acres search URLs",
       "type": "array",
-      "description": "Optional. Paste complete property results URLs, including 99acres commercial or plot searches, to preserve portal filters. A URL on page 5 continues from page 5. The URLs override the quick-start portal, transaction, and city fields.",
+      "description": "Optional. Paste complete property results URLs, including 99acres commercial or plot searches, to preserve portal filters. A URL on page 5 continues from page 5. Listing, project and new-projects pages are also accepted and read once each. The URLs override the quick-start portal, transaction, and city fields.",
       "editor": "stringList",
       "items": { "type": "string" },
       "maxItems": 10,

@@ -31,12 +31,17 @@ export interface NormalizedInput {
     priceChangeThresholdPercent: number;
 }
 
+/** A pasted URL that is not a results list: one listing, one project, or a
+ * new-projects directory. Such a page is read once, without pagination. */
+export type PageKind = 'listing' | 'project' | 'projects';
+
 export interface SearchUrlDefinition {
     source: Exclude<PropertySource, 'both'>;
     transactionType: TransactionType;
     city: string;
     citySlug: string;
     url: string;
+    pageKind?: PageKind;
 }
 
 export interface ScrapeJob {
@@ -50,6 +55,7 @@ export interface ScrapeJob {
     isCustomUrl: boolean;
     /** The user's original text when `city` was corrected after a portal rejection. */
     cityQuery?: string;
+    pageKind?: PageKind;
 }
 
 export interface PropertyRecord {

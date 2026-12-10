@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { ProxyConfiguration } from 'apify';
 import { normalizeInput } from './input.js';
+import { buildJobs } from './routes.js';
 
 test('uses a one-result Mumbai MagicBricks Residential India default', () => {
     const input = normalizeInput(null);
@@ -73,10 +74,16 @@ test('99acres commercial and plot search URLs retain their city, transaction and
     assert.match(input.searchUrls[0].url, /-ffid-page-2$/);
 });
 
-test('standalone PIN codes and project directories get actionable input errors', () => {
-    assert.throws(() => normalizeInput({ cities: ['560001'] }), /City field needs a city name.*PIN-code search/);
-    assert.throws(() => normalizeInput({ searchUrls: ['https://www.magicbricks.com/new-projects-mumbai'] }),
-        /new-projects directory.*property sale or rental results URL/);
+test('standalone PIN codes reach the per-entry resolver; project directories are read as project lists', () => {
+    // A PIN code is resolved per entry (location-resolver.ts), so it cannot fail the other cities.
+    assert.deepEqual(normalizeInput({ cities: ['560001', 'Pune'] }).cities, ['560001', 'Pune']);
+    const [mb] = normalizeInput({ searchUrls: ['https://www.magicbricks.com/new-projects-mumbai'] }).searchUrls;
+    assert.deepEqual([mb.pageKind, mb.city, mb.transactionType], ['projects', 'Mumbai', 'sale']);
+    const [residential] = normalizeInput({ searchUrls: ['https://www.magicbricks.com/new-projects/Bangalore-Residential-projects'] }).searchUrls;
+    assert.deepEqual([residential.url, residential.pageKind, residential.city], ['https://www.magicbricks.com/new-projects-Bangalore', 'projects', 'Bangalore']);
+    const [acres] = normalizeInput({ searchUrls: ['https://www.99acres.com/new-launch-projects-in-pune-ffid'] }).searchUrls;
+    assert.deepEqual([acres.pageKind, acres.city], ['projects', 'Pune']);
+    assert.equal(normalizeInput({ searchUrls: ['https://www.99acres.com/property-in-pune-ffid'] }).searchUrls[0].pageKind, undefined);
     assert.doesNotThrow(() => normalizeInput({ cities: ['Sector 62, Noida'] }));
     assert.doesNotThrow(() => normalizeInput({ cities: ['560001'],
         searchUrls: ['https://www.99acres.com/property-in-bangalore-ffid'],
@@ -239,15 +246,19 @@ test('malformed encoded search paths and non-object proxy input fail safely befo
     assert.throws(() => normalizeInput(['private-secret'] as never), /JSON object/);
 });
 
-test('single listing and project pages are rejected before any request with a clear message', () => {
-    for (const url of [
-        'https://www.magicbricks.com/propertyDetails/2-BHK-1000-Sq-ft-Multistorey-Apartment-FOR-Sale-Andheri-West-in-Mumbai&id=4d423737393337383930',
-        'https://www.magicbricks.com/lodha-amara-thane-pdpid-4d4235303033313533',
-        'https://www.99acres.com/2-bhk-flat-in-mumbai-1000-sq-ft-spid-R911000001',
-        'https://www.99acres.com/lodha-amara-thane-npxid-r12345',
+test('single listing and project pages are read as one page each instead of rejected', () => {
+    for (const [url, kind] of [
+        ['https://www.magicbricks.com/propertyDetails/2-BHK-1000-Sq-ft-Multistorey-Apartment-FOR-Sale-Andheri-West-in-Mumbai&id=4d423737393337383930', 'listing'],
+        ['https://www.magicbricks.com/lodha-amara-thane-pdpid-4d4235303033313533', 'project'],
+        ['https://www.99acres.com/2-bhk-flat-in-mumbai-1000-sq-ft-spid-R911000001', 'listing'],
+        ['https://www.99acres.com/lodha-amara-thane-npxid-r12345', 'project'],
     ]) {
-        assert.throws(() => normalizeInput({ searchUrls: [url] }), /single (listing|project) page, not a search results page/, url);
+        const input = normalizeInput({ searchUrls: [url], maxResults: 100 });
+        assert.equal(input.searchUrls[0].pageKind, kind, url);
+        assert.equal(buildJobs(input, ['magicbricks', '99acres']).length, 1, `${url} is never paginated`);
     }
+    assert.equal(normalizeInput({ searchUrls: ['https://www.magicbricks.com/propertyDetails/2-BHK-1000-Sq-ft-Multistorey-Apartment-FOR-Sale-Andheri-West-in-Mumbai&id=4d423737393337383930'] })
+        .searchUrls[0].city, 'Mumbai');
     for (const url of [
         'https://www.magicbricks.com/property-for-sale/residential-real-estate?cityName=Thane',
         'https://www.99acres.com/2-bhk-flats-for-sale-in-pune-ffid',

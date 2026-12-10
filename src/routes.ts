@@ -9,6 +9,9 @@ import { PropertyMonitorError, savePropertyMonitor } from './property-monitor.js
 import { readCanonical99State, type Canonical99State } from './99acres-state.js';
 import { readInitial99State } from './99acres-initial-state.js';
 import { isIndianStateName, parseCityInput, suggestMagicBricksCity } from './city-aliases.js';
+import {
+    INDIA_POST_PINCODE_URL, MAGICBRICKS_AUTOSUGGEST_URL, resolveLocationInput, type LocationLookup, type LocationResolution, type LocationSuggestion,
+} from './location-resolver.js';
 import type { ActorInput, NormalizedInput, PropertyRecord, PropertySource, ScrapeJob } from './types.js';
 
 const CHARGE_EVENT_NAME = 'property-scraped';
@@ -46,6 +49,35 @@ export interface PropertyScrapeRuntime {
     setStatus(message: string): Promise<void>;
     saveMonitor: typeof savePropertyMonitor;
     wait(ms: number): Promise<void>;
+    /** MagicBricks autosuggest JSON for City-field text. Absent: static tables only. */
+    fetchLocationSuggestions?(text: string, proxy: PageProxy): Promise<unknown>;
+    /** India Post JSON for a 6-digit PIN code. Absent: PIN codes cannot be resolved. */
+    fetchPincode?(pin: string): Promise<unknown>;
+}
+
+const LOOKUP_TIMEOUT_MS = 15_000;
+const LOOKUP_MAX_BYTES = 1024 * 1024;
+
+async function fetchLookupJson(url: string, proxy: PageProxy, headers: Record<string, string>): Promise<unknown> {
+    let lastError: unknown;
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+        let dispatcher: Dispatcher | undefined;
+        try {
+            const proxyUrl = proxy ? await proxy.newUrl() : undefined;
+            dispatcher = proxyUrl ? new ProxyAgent(proxyUrl) : undefined;
+            const response = await fetch(url, { headers, dispatcher, signal: createRequestSignal(LOOKUP_TIMEOUT_MS) });
+            if (!response.ok) {
+                await response.body?.cancel();
+                throw new Error(`Location lookup returned HTTP ${response.status}`);
+            }
+            return JSON.parse(await readBoundedResponseText(response, LOOKUP_MAX_BYTES));
+        } catch (error) {
+            lastError = error;
+        } finally {
+            try { await dispatcher?.destroy(); } catch { /* cleanup only */ }
+        }
+    }
+    throw lastError;
 }
 
 const actorRuntime: PropertyScrapeRuntime = {
@@ -61,7 +93,54 @@ const actorRuntime: PropertyScrapeRuntime = {
     setStatus: async message => { await Actor.setStatusMessage(message); },
     saveMonitor: savePropertyMonitor,
     wait: delay,
+    fetchLocationSuggestions,
+    fetchPincode: fetchPincodeLookup,
 };
+
+export function fetchLocationSuggestions(text: string, proxy: PageProxy): Promise<unknown> {
+    return fetchLookupJson(`${MAGICBRICKS_AUTOSUGGEST_URL}${encodeURIComponent(text)}`, proxy, {
+        ...REQUEST_HEADERS, accept: 'application/json, text/javascript, */*; q=0.01',
+        'x-requested-with': 'XMLHttpRequest', referer: 'https://www.magicbricks.com/',
+    });
+}
+
+export function fetchPincodeLookup(pin: string): Promise<unknown> {
+    return fetchLookupJson(`${INDIA_POST_PINCODE_URL}${encodeURIComponent(pin)}`, undefined, {
+        accept: 'application/json', 'user-agent': REQUEST_HEADERS['user-agent'],
+    });
+}
+
+/** Resolve every City-field entry once. Lookups follow the run's connection;
+ * a rejected no-proxy lookup is retried once through Residential India, the
+ * same rule page requests follow. */
+async function resolveCityInputs(input: NormalizedInput, runtime: PropertyScrapeRuntime, proxy: PageProxy,
+    direct: boolean, allowLookups: boolean): Promise<Map<string, LocationResolution>> {
+    const resolutions = new Map<string, LocationResolution>();
+    if (input.searchUrls.length > 0) return resolutions;
+    let fallbackProxy: PageProxy;
+    const suggest = runtime.fetchLocationSuggestions;
+    const lookup: LocationLookup | null = allowLookups && suggest ? {
+        suggest: async text => {
+            try { return await suggest(text, proxy); }
+            catch (error) {
+                if (!direct) throw error;
+                fallbackProxy ??= await runtime.createProxy({ ...RESIDENTIAL_INDIA_PROXY });
+                if (!fallbackProxy) throw error;
+                return suggest(text, fallbackProxy);
+            }
+        },
+        ...(runtime.fetchPincode ? { pincode: (pin: string) => runtime.fetchPincode!(pin) } : {}),
+    } : null;
+    const cache = new Map<string, Promise<LocationSuggestion[]>>();
+    for (const city of input.cities) {
+        const resolution = await resolveLocationInput(city, lookup, cache);
+        resolutions.set(city, resolution);
+        if (resolution.method !== 'static' || resolution.note) {
+            log.info('Resolved City-field entry', { input: resolution.input, searched: resolution.searchText, method: resolution.method });
+        }
+    }
+    return resolutions;
+}
 
 async function saveRunSummary(runtime: PropertyScrapeRuntime, value: unknown, failure?: PropertyFailureError): Promise<void> {
     try { await runtime.setValue('RUN_SUMMARY', value); }
@@ -82,12 +161,12 @@ export async function scrapeProperties(rawInput: ActorInput, runtime: PropertySc
         throw failure;
     }
     const configuredSources = resolveSources(input.source);
-    const jobs = buildJobs(input, configuredSources);
     const observedAt = new Date().toISOString();
     const savedRecords: PropertyRecord[] = [];
     const searchFailures = new Map<string, number>();
     const repeatedPages = new Set<string>();
-    const sources = [...new Set(jobs.map((job) => job.source))];
+    const sources: Array<Exclude<PropertySource, 'both'>> = input.searchUrls.length > 0
+        ? [...new Set(input.searchUrls.map(search => search.source))] : configuredSources;
     const seen = new Set<string>();
     const sourceCounts = new Map<string, number>();
     const attemptedSources = new Set<string>();
@@ -124,6 +203,17 @@ export async function scrapeProperties(rawInput: ActorInput, runtime: PropertySc
             catch { log.warning('Proxy failure status could not be updated.', { category: failure.info.category }); }
             throw failure;
         }
+    }
+    const resolutions = await resolveCityInputs(input, runtime, proxyConfiguration, requestedConnection === 'direct', !spendingLimitReached);
+    const locationResolutions = [...resolutions.values()].filter(item => item.method !== 'static' || item.note)
+        .map(item => ({ input: item.input, searched: item.searchText, method: item.method, note: item.note }));
+    const unresolvedInputs = [...resolutions.values()].filter(item => item.searchText === null);
+    const jobs = buildJobs(input, configuredSources, resolutions);
+    if (jobs.length === 0) {
+        const failure = new PropertyFailureError({ category: 'INPUT_INVALID',
+            message: `${unresolvedInputs.map(item => item.note).filter(Boolean).join(' ') || 'No searchable city was supplied.'} No listings were saved and none were charged.` });
+        await saveRunSummary(runtime, { ...preflightFailureSummary('INPUT_INVALID', failure.info, sources), locationResolutions }, failure);
+        throw failure;
     }
     let fatalBillingError: Error | null = null;
     let fatalProxyError: PropertyFailureError | null = null;
@@ -181,10 +271,12 @@ export async function scrapeProperties(rawInput: ActorInput, runtime: PropertySc
             };
             const fetchOptions: FetchHtmlOptions = {
                 validate: html => {
-                    parsedRecords = job.source === 'magicbricks' ? parseMagicBricks(html, job) : parse99Acres(html, job, current99State(html));
+                    parsedRecords = job.pageKind ? parseKindPage(html, job)
+                        : job.source === 'magicbricks' ? parseMagicBricks(html, job) : parse99Acres(html, job, current99State(html));
                     return classifyPropertyPage(html, parsedRecords.length);
                 },
-                completePrefix: job.source === 'magicbricks'
+                completePrefix: job.pageKind ? (job.pageKind === 'projects' ? undefined : text => completeSinglePage(text, job))
+                    : job.source === 'magicbricks'
                     ? text => completeMagicPrefix(text, job, input, rowsNeeded, seen)
                     // Keep the already tested batch transport unchanged. Cost work here
                     // targets one requested row or a one-row remaining billing capacity.
@@ -275,7 +367,11 @@ export async function scrapeProperties(rawInput: ActorInput, runtime: PropertySc
             searchFailures.set(searchKey, (searchFailures.get(searchKey) ?? 0) + 1);
             if (shouldStopFailedSearch(searchFailures.get(searchKey)!)
                 || (activeConnection === 'direct' && isSourceAccessRejection(failure.info))
-                || (job.isCustomUrl && isMissingSearchPage(failure.info.httpStatus))) {
+                || (job.isCustomUrl && isMissingSearchPage(failure.info.httpStatus))
+                // Page 1 of a city search answered "unknown city" (99acres 404, MagicBricks 500
+                // after retries): later pages of the same search cannot exist either.
+                || (!job.isCustomUrl && job.page === 1 && (isMissingSearchPage(failure.info.httpStatus)
+                    || (job.source === 'magicbricks' && failure.info.httpStatus === 500)))) {
                 exhaustedSearches.add(searchKey);
             }
             log.warning('Property page failed', {
@@ -358,6 +454,7 @@ export async function scrapeProperties(rawInput: ActorInput, runtime: PropertySc
             residentialFallbackReason: residentialFallback.reason,
         },
         terminalFailure: terminalFailure?.info ?? null,
+        locationResolutions,
         stopReason: fatalBillingError ? 'OUTPUT_BILLING_FAILURE'
             : fatalProxyError ? 'PROXY_CONFIGURATION_FAILURE'
             : spendingLimitReached ? 'SPENDING_LIMIT'
@@ -410,7 +507,7 @@ export async function scrapeProperties(rawInput: ActorInput, runtime: PropertySc
             log.info('Property scrape stopped without requesting or saving more listings because the spending limit was reached.');
             return;
         }
-        await runtime.setStatus('Search completed successfully, but no listings matched the supplied filters.');
+        await runtime.setStatus(withLocationNotes('Search completed successfully, but no listings matched the supplied filters.', locationResolutions));
         log.info('Property scrape finished with no matching listings', { processedPages, failedPages });
         return;
     }
@@ -421,6 +518,18 @@ export async function scrapeProperties(rawInput: ActorInput, runtime: PropertySc
         failedPages,
         sourceCounts: Object.fromEntries(sourceCounts),
     });
+    if (!spendingLimitReached && locationResolutions.some(item => item.note)) {
+        await runtime.setStatus(withLocationNotes(`Saved ${pushed} property listing${pushed === 1 ? '' : 's'}.`, locationResolutions));
+    }
+}
+
+/** Status text that says how City-field entries were searched (state, PIN code,
+ * corrected spelling or skipped). Bounded so a 20-city input stays readable. */
+function withLocationNotes(message: string, resolutions: Array<{ note: string | null }>): string {
+    const notes = [...new Set(resolutions.map(item => item.note).filter((note): note is string => Boolean(note)))];
+    if (notes.length === 0) return message;
+    const text = `${message} ${notes.join(' ')}`;
+    return text.length > 600 ? `${text.slice(0, 597)}...` : text;
 }
 
 /** After MagicBricks rejected page 1 of a city search with HTTP 500, re-point
@@ -561,14 +670,16 @@ function resolveSources(source: PropertySource): Array<Exclude<PropertySource, '
     return ['magicbricks', '99acres'];
 }
 
-export function buildJobs(input: NormalizedInput, sources: Array<Exclude<PropertySource, 'both'>>): ScrapeJob[] {
+export function buildJobs(input: NormalizedInput, sources: Array<Exclude<PropertySource, 'both'>>,
+    resolutions?: Map<string, Pick<LocationResolution, 'searchText'>>): ScrapeJob[] {
     const requestedPages = calculatePageLimit(input.maxResults);
 
     if (input.searchUrls.length > 0) {
         const customJobs: ScrapeJob[] = [];
         const searches = input.searchUrls.map(search => ({
             search, startPage: searchUrlStartPage(new URL(search.url), search.source),
-            pageLimit: search.source === '99acres' ? calculate99AcresPageLimit(input.maxResults) : requestedPages,
+            // One listing, one project, or a directory whose ?page=2 repeats page 1 (MagicBricks, live 10 Dec 2026).
+            pageLimit: search.pageKind ? 1 : search.source === '99acres' ? calculate99AcresPageLimit(input.maxResults) : requestedPages,
         }));
         const maxPages = Math.max(...searches.map(search => search.pageLimit));
 
@@ -597,9 +708,19 @@ export function buildJobs(input: NormalizedInput, sources: Array<Exclude<Propert
         )),
     );
 
+    // Entries the resolver could not turn into a searchable place get no jobs;
+    // two entries naming the same place share one search.
+    const searches: Array<{ query: string; text: string }> = [];
+    for (const query of input.cities) {
+        const resolved = resolutions?.get(query);
+        if (resolved && resolved.searchText === null) continue;
+        const text = resolved?.searchText ?? query;
+        if (!searches.some(search => slugCity(search.text) === slugCity(text))) searches.push({ query, text });
+    }
+
     for (let page = 1; page <= maxPages; page += 1) {
-        for (const city of input.cities) {
-            const citySlug = slugCity(city);
+        for (const { query, text } of searches) {
+            const citySlug = slugCity(text);
 
             for (const source of sources) {
                 const sourcePageLimit = source === '99acres'
@@ -610,12 +731,13 @@ export function buildJobs(input: NormalizedInput, sources: Array<Exclude<Propert
                 jobs.push({
                     source,
                     transactionType: input.transactionType,
-                    city,
+                    city: text,
                     citySlug,
                     page,
-                    url: buildSourceUrl(source, input.transactionType, city, citySlug, page),
+                    url: buildSourceUrl(source, input.transactionType, text, citySlug, page),
                     searchKey: `${source}:${input.transactionType}:${citySlug}`,
                     isCustomUrl: false,
+                    ...(text === query ? {} : { cityQuery: query }),
                 });
             }
         }
@@ -1109,6 +1231,268 @@ export function parse99Acres(html: string, job: ScrapeJob, canonical = readCanon
         });
     }
 
+    return records;
+}
+
+// Pasted pages that are not results lists (verified live 10 Dec 2026): a listing
+// or project page holds its data as JSON-LD within the first ~35 KB, a MagicBricks
+// new-projects page as a JSON-LD ItemList plus project cards, and a 99acres
+// new-projects page in window.__initialData__.npsrpState.
+
+export function parseKindPage(html: string, job: ScrapeJob): PropertyRecord[] {
+    const rows = job.pageKind === 'projects'
+        ? job.source === 'magicbricks' ? parseMagicProjectDirectory(html, job) : parse99ProjectDirectory(html, job)
+        : parseSinglePage(html, job);
+    // A pasted page names its own city; the City field default (Mumbai) does not apply.
+    return rows.map(row => ({ ...row, cityQuery: job.cityQuery ?? row.city ?? row.cityQuery }));
+}
+
+/** Stop reading once the page's own record is complete; reading 1.3 MB for one
+ * row would cost more residential traffic than the row earns. */
+export function completeSinglePage(text: string, job: ScrapeJob): string | null {
+    if (text.length > 400_000) return null;
+    const [row] = parseSinglePage(text, job);
+    return row && row.price !== null && (row.locality || row.city) && (job.pageKind === 'project' || row.area !== null) ? text : null;
+}
+
+function blankRecord(job: ScrapeJob, position: number): PropertyRecord {
+    return { source: job.source, transactionType: job.transactionType, cityQuery: job.cityQuery ?? job.city,
+        propertyId: '', title: null, propertyType: null, bhk: null, price: null, priceDisplay: null, pricePerSqft: null,
+        depositDisplay: null, area: null, areaUnit: null, areaType: null, bedrooms: null, bathrooms: null, balconies: null,
+        furnishing: null, status: null, floor: null, projectName: null, locality: null, city: null, address: null,
+        latitude: null, longitude: null, listedBy: null, verified: null, featured: null, postedAt: null, propertyAge: null,
+        facing: null, ownership: null, parking: null, reraId: null, maintenanceDisplay: null, amenities: [],
+        imageUrl: null, imageUrls: [], imagesCount: 0, propertyUrl: job.url, searchUrl: job.url, searchPage: job.page,
+        resultPosition: position, description: null, scrapedAt: new Date().toISOString() };
+}
+
+function ldFloorSize(value: unknown): { value: number | null; unit: string | null } {
+    const text = isObject(value)
+        ? [asString(value.value), asString(value.name), asString(value.unitCode), asString(value.unitText)].filter(Boolean).join(' ')
+        : asString(value);
+    const match = text?.match(/(\d[\d,]*(?:\.\d+)?)\s*(FTK|MTK|YDK|sq\.?\s*ft|sqft|square\s*feet|sq\.?\s*m|sqm|square\s*met(?:er|re)s?|sq\.?\s*y(?:ards?|d)|sqyd)?/i);
+    if (!match) return { value: null, unit: null };
+    const unit = (match[2] ?? 'sqft').toLowerCase();
+    return { value: toNumber(match[1]), unit: /ydk|y/.test(unit) ? 'sqyd' : /mtk|m/.test(unit) ? 'sqm' : 'sqft' };
+}
+
+function ldImages(value: unknown): string[] {
+    return uniqueStrings((Array.isArray(value) ? value : [value])
+        .map(item => isObject(item) ? asString(item.url) ?? asString(item.contentUrl) : asString(item))
+        .filter((url): url is string => Boolean(url && /^https:\/\/[^\s"'<>]+$/i.test(url)))).slice(0, 20);
+}
+
+function formatInr(value: number): string {
+    if (value >= 10_000_000) return `INR ${Number((value / 10_000_000).toFixed(2))} Cr`;
+    if (value >= 100_000) return `INR ${Number((value / 100_000).toFixed(2))} Lac`;
+    return `INR ${value.toLocaleString('en-IN')}`;
+}
+
+function priceRangeDisplay(low: number | null, high: number | null): string | null {
+    if (low === null) return null;
+    return high !== null && high > low ? `${formatInr(low)} - ${formatInr(high).replace(/^INR /, '')}` : formatInr(low);
+}
+
+function metaContent(html: string, property: string): string | null {
+    const tag = html.match(new RegExp(`<meta[^>]+(?:property|name)=["']${escapeRegExp(property)}["'][^>]*>`, 'i'))?.[0];
+    const content = tag?.match(/\scontent=["']([^"']*)["']/i)?.[1];
+    return content ? cleanText(decodeHtml(content)) : null;
+}
+
+export function parseSinglePage(html: string, job: ScrapeJob): PropertyRecord[] {
+    if (job.source === '99acres' && job.pageKind === 'listing') {
+        // The listing's JSON-LD has no Offer; its own og:title carries the asking price.
+        const [row] = parse99Acres(html, job);
+        if (!row) return [];
+        const titlePrice = extractPriceDisplay(metaContent(html, 'og:title'));
+        const price = row.price ?? parseIndianMoney(titlePrice);
+        return [{ ...row, price, priceDisplay: row.priceDisplay ?? (row.price === null ? titlePrice : null),
+            pricePerSqft: row.pricePerSqft ?? calculatePricePerSqft(price, row.area, row.areaUnit) }];
+    }
+    const nodes = collectLdObjects(html);
+    const offerNode = nodes.find(node => node.offers !== undefined && asString(node.name));
+    const placeNode = nodes.find(node => isObject(node.address) && (node.numberOfRooms !== undefined || node.floorSize !== undefined))
+        ?? nodes.find(node => isObject(node.address));
+    if (!offerNode && !placeNode) return [];
+    const main = asObject(offerNode?.mainEntity);
+    const address = asObject(placeNode?.address ?? main.address ?? offerNode?.address);
+    const geo = asObject(placeNode?.geo ?? main.geo ?? offerNode?.geo ?? nodes.find(node => isObject(node.geo))?.geo);
+    const offer = asObject([offerNode?.offers].flat()[0]);
+    const low = finiteNumber(offer.price) ?? finiteNumber(offer.lowPrice);
+    const price = low !== null && low > 0 ? low : null;
+    const high = finiteNumber(offer.highPrice);
+    const name = cleanText(asString(offerNode?.name) ?? asString(placeNode?.name));
+    const description = redactSensitiveText(cleanText(asString(offerNode?.description) ?? asString(placeNode?.description)));
+    const domain = job.source === 'magicbricks' ? 'magicbricks.com' : '99acres.com';
+    const url = portalListingUrl(asString(offerNode?.url) ?? asString(placeNode?.url), domain) ?? new URL(job.url);
+    url.protocol = 'https:';
+    url.hash = '';
+    const isProject = job.pageKind === 'project';
+    const area = isProject ? { value: null, unit: null } : ldFloorSize(placeNode?.floorSize);
+    const features = [main.amenityFeature, offerNode?.amenityFeature].flat().filter(isObject);
+    const feature = (label: string) => cleanText(asString(features.find(item => cleanText(asString(item.name)).toLowerCase() === label)?.value)) || null;
+    const rooms = finiteNumber(placeNode?.numberOfRooms);
+    const bhk = isProject ? null : rooms !== null ? Math.round(rooms) : extractBhk(name) ?? extractBhk(description);
+    const imageUrls = ldImages(offerNode?.image ?? placeNode?.image);
+    const id = job.source === 'magicbricks'
+        ? (isProject ? url.pathname.match(/-pdpid-([a-z0-9]+)/i)?.[1] : extractMagicId(url.href))
+        : url.pathname.match(/-npxid-([a-z0-9]+)/i)?.[1] ?? extract99AcresId(url.href);
+    return [{
+        ...blankRecord(job, 1),
+        propertyId: id ?? stableId(job.source, url.href),
+        title: name || null,
+        propertyType: isProject ? 'Project' : extractPropertyType(`${name} ${placeNode ? ldTypes(placeNode).join(' ') : ''}`),
+        bhk,
+        bedrooms: bhk,
+        bathrooms: finiteNumber(placeNode?.numberOfBathroomsTotal) ?? (Number(description.match(/(\d+)\s*Baths?\b/i)?.[1]) || null),
+        price,
+        priceDisplay: priceRangeDisplay(price, high),
+        pricePerSqft: calculatePricePerSqft(price, area.value, area.unit),
+        area: area.value,
+        areaUnit: area.unit,
+        furnishing: feature('furnishing') ?? extractFurnishing(description),
+        parking: feature('parking'),
+        status: extractStatus(description, job.transactionType),
+        floor: isProject ? null : extractFloor(description),
+        projectName: isProject ? name || null : name.match(/\bin\s+(.+?),\s*[^,]+,\s*[^,]+$/i)?.[1] ?? null,
+        locality: cleanText(asString(address.addressLocality)) || null,
+        city: cleanText(asString(address.addressRegion)) || parseCityInput(job.source, job.city).city,
+        address: cleanText(asString(address.streetAddress)) || buildAddress(address),
+        latitude: finiteNumber(geo.latitude),
+        longitude: finiteNumber(geo.longitude),
+        imageUrl: imageUrls[0] ?? null,
+        imageUrls,
+        imagesCount: imageUrls.length,
+        propertyUrl: url.href,
+        description: description ? truncate(description, 800) : null,
+    }];
+}
+
+function ldTypes(node: AnyObject): string[] {
+    return [node['@type'], node.type].flat().filter((value): value is string => typeof value === 'string');
+}
+
+function configurationBhk(text: string): number | null {
+    const list = text.match(/((?:\d+\s*,\s*)*\d+)\s*BHK/i)?.[1];
+    const values = list?.split(',').map(value => Number(value.trim())).filter(Number.isFinite) ?? [];
+    return values.length ? Math.min(...values) : null;
+}
+
+export function parseMagicProjectDirectory(html: string, job: ScrapeJob): PropertyRecord[] {
+    const city = parseCityInput('magicbricks', job.city).city;
+    return extractMagicListItems(html).filter(item => /-pdpid-/i.test(item.url)).map((item, index) => {
+        const url = new URL(item.url);
+        url.search = '';
+        url.hash = '';
+        // The project card repeats the link after the JSON-LD list.
+        const first = html.indexOf(url.pathname);
+        const card = first >= 0 ? html.indexOf(url.pathname, first + url.pathname.length) : -1;
+        const start = card >= 0 ? html.indexOf('>', card) + 1 : -1;
+        const text = start > 0 ? cleanText(stripHtml(html.slice(start, start + 3000))) : '';
+        const name = cleanText(item.name);
+        const at = name ? text.toLowerCase().indexOf(name.toLowerCase()) : -1;
+        const rest = at >= 0 ? text.slice(at + name.length) : '';
+        const locality = rest.match(new RegExp(`^\\s*(.{2,80}?),\\s*${escapeRegExp(city)}\\b`, 'i'))?.[1] ?? null;
+        const priceDisplay = extractPriceDisplay(rest.slice(0, 200));
+        const price = parseIndianMoney(priceDisplay);
+        return {
+            ...blankRecord(job, index + 1),
+            propertyId: url.pathname.match(/-pdpid-([a-z0-9]+)/i)?.[1] ?? stableId('magicbricks', url.href),
+            title: name || null,
+            propertyType: 'Project',
+            bhk: configurationBhk(rest.slice(0, 300)),
+            bedrooms: configurationBhk(rest.slice(0, 300)),
+            price,
+            priceDisplay,
+            status: extractStatus(rest.slice(0, 300), 'sale'),
+            projectName: name || null,
+            locality: locality ? cleanText(locality) : null,
+            city,
+            address: locality ? `${cleanText(locality)}, ${city}` : city,
+            propertyUrl: url.href,
+            description: rest ? redactSensitiveText(truncate(rest.slice(0, 300), 300)) : null,
+        };
+    });
+}
+
+/** The value assigned to window.<name> as JSON, or null when absent or truncated. */
+function readWindowJson(html: string, name: string): AnyObject | null {
+    const marker = html.indexOf(`window.${name}`);
+    const start = marker < 0 ? -1 : html.indexOf('{', html.indexOf('=', marker));
+    if (start < 0) return null;
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    for (let index = start; index < html.length; index += 1) {
+        const char = html[index];
+        if (inString) {
+            if (escaped) escaped = false;
+            else if (char === '\\') escaped = true;
+            else if (char === '"') inString = false;
+            continue;
+        }
+        if (char === '"') inString = true;
+        else if (char === '{') depth += 1;
+        else if (char === '}' && --depth === 0) {
+            try { return asObject(JSON.parse(html.slice(start, index + 1))); } catch { return null; }
+        }
+    }
+    return null;
+}
+
+export function parse99ProjectDirectory(html: string, job: ScrapeJob): PropertyRecord[] {
+    const data = asObject(asObject(asObject(asObject(readWindowJson(html, '__initialData__')?.npsrpState).searchResultsData).data));
+    const projects = Array.isArray(data.newProjects) ? data.newProjects.filter(isObject) : [];
+    const records: PropertyRecord[] = [];
+    for (const item of projects) {
+        const url = portalListingUrl(asString(item.PROJECT_LANDING_URL), '99acres.com');
+        const name = cleanText(asString(item.NAME));
+        if (!url || !name || !/-npxid-[a-z0-9]+$/i.test(url.pathname)) continue;
+        url.protocol = 'https:';
+        url.search = '';
+        url.hash = '';
+        let summary: AnyObject[] = [];
+        try {
+            let value: unknown = item.PROJECT_SUMMARY_JSON;
+            for (let depth = 0; depth < 2 && typeof value === 'string'; depth += 1) value = JSON.parse(value);
+            summary = Array.isArray(value) ? value.filter(isObject) : [];
+        } catch { summary = []; }
+        const prices = summary.map(entry => finiteNumber(entry.MIN_PRICE)).filter((value): value is number => value !== null && value > 0);
+        const highs = summary.map(entry => finiteNumber(entry.MAX_PRICE)).filter((value): value is number => value !== null && value > 0);
+        const displayPrice = cleanText(asString(item.displayPrice)) || null;
+        const low = prices.length ? Math.min(...prices) : parseIndianMoney(displayPrice);
+        const high = highs.length ? Math.max(...highs) : null;
+        const configuration = cleanText(asString(item.propTypeStr));
+        const imageUrls = ldImages((() => { try { return JSON.parse(String(item.IMAGE ?? '""')); } catch { return null; } })());
+        let rera: AnyObject = {};
+        try { rera = asObject(JSON.parse(String(item.RERA_DETAILS ?? '{}'))); } catch { rera = {}; }
+        const locality = cleanText(asString(item.LOCALITY_LABEL)) || null;
+        const city = cleanText(asString(item.CITY_LABEL)) || parseCityInput('99acres', job.city).city;
+        records.push({
+            ...blankRecord(job, records.length + 1),
+            propertyId: url.pathname.match(/-npxid-([a-z0-9]+)$/i)![1],
+            title: name,
+            propertyType: 'Project',
+            bhk: configurationBhk(configuration),
+            bedrooms: configurationBhk(configuration),
+            price: low,
+            priceDisplay: displayPrice ?? priceRangeDisplay(low, high),
+            status: cleanText(asString(item.POSSESSION_STATUS)) || null,
+            projectName: name,
+            locality,
+            city,
+            address: cleanText(asString(item.LOCALITYCITY)) || [locality, city].filter(Boolean).join(', ') || null,
+            latitude: finiteNumber(item.LATITUDE),
+            longitude: finiteNumber(item.LONGITUDE),
+            listedBy: cleanText(asString(item.BUILDERNAME)) || null,
+            reraId: cleanText(asString(rera.REGISTRATION_NUMBER)) || null,
+            imageUrl: imageUrls[0] ?? null,
+            imageUrls,
+            imagesCount: imageUrls.length,
+            propertyUrl: url.href,
+            description: redactSensitiveText(truncate(cleanText(asString(item.description)).replace(/^"|"$/g, ''), 800)) || null,
+        });
+    }
     return records;
 }
 

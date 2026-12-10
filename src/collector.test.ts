@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { Response, type fetch } from 'undici';
 import { fetchHtml, scrapeProperties, type PropertyScrapeRuntime } from './routes.js';
-import { commitPropertyMonitor, PropertyMonitorError } from './property-monitor.js';
+import { commitPropertyMonitor, lockMonitorWriter, PropertyMonitorError } from './property-monitor.js';
 import { PropertyFailureError } from './failures.js';
 import type { PropertyRecord } from './types.js';
 
@@ -631,4 +631,15 @@ test('two full watchlist runs commit baseline then repeat history and CSV withou
     assert.equal((reports[1].changes as Array<{ change: string }>)[0].change, 'UNCHANGED');
     assert.match(csvs[0], /FIRST_SEEN/);
     assert.match(csvs[1], /UNCHANGED/);
+});
+
+test('a new watchlist waits briefly for its lock request to reach the queue head', async () => {
+    const heads = [[], [], [{ id: 'writer' }]];
+    const waits: number[] = [];
+    assert.equal(await lockMonitorWriter(async () => ({ items: heads.shift() ?? [] }), 'writer', 4, async ms => { waits.push(ms); }), 'writer');
+    assert.deepEqual(waits, [1500, 3000]);
+    // A lock held by a concurrent run is still reported, after a bounded wait.
+    let calls = 0;
+    assert.equal(await lockMonitorWriter(async () => { calls += 1; return { items: [{ id: 'other' }] }; }, 'writer', 3, async () => {}), null);
+    assert.equal(calls, 3);
 });

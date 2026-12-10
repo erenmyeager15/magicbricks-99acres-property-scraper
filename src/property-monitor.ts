@@ -49,6 +49,22 @@ export async function commitPropertyMonitor(
     if (failed) throw new PropertyMonitorError(failure instanceof Error ? failure.message : String(failure), historyCommitted);
 }
 
+/** A just-added request can be missing from the queue head for a few seconds,
+ * which would fail the first watchlist run of a new name. Retry briefly; a lock
+ * held by a concurrent run is still reported after the last attempt. */
+export async function lockMonitorWriter(
+    listAndLock: () => Promise<{ items: Array<{ id: string }> }>, requestId: string,
+    attempts = 4, wait = (ms: number) => new Promise<void>(resolve => { setTimeout(resolve, ms); }),
+): Promise<string | null> {
+    for (let attempt = 1; attempt <= attempts; attempt += 1) {
+        const lease = await listAndLock();
+        const lock = lease.items.find(entry => entry.id === requestId)?.id;
+        if (lock) return lock;
+        if (attempt < attempts) await wait(1500 * attempt);
+    }
+    return null;
+}
+
 export async function savePropertyMonitor(
     name: string, rows: PropertyRecord[], scope: string, observedAt: string,
     threshold: number, coverage: Record<string, unknown>,
@@ -62,8 +78,7 @@ export async function savePropertyMonitor(
     const queueClient = client.requestQueue(queue.id, { clientKey: randomUUID().replace(/-/g, '') });
     const item = await queueClient.addRequest({ uniqueKey: 'property-watch-writer-v1', url: 'https://www.magicbricks.com/' });
     if (item.wasAlreadyHandled) throw new Error('Monitor lock is invalid; use a new monitorStoreName.');
-    const lease = await queueClient.listAndLockHead({ lockSecs: 300, limit: 1 });
-    const lock = lease.items.find(entry => entry.id === item.requestId)?.id;
+    const lock = await lockMonitorWriter(() => queueClient.listAndLockHead({ lockSecs: 300, limit: 1 }), item.requestId);
     if (!lock) throw new Error('Another run is updating this monitor. Try again after it finishes.');
     const storeClient = client.keyValueStore(store.id);
     await commitPropertyMonitor({

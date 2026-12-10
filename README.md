@@ -10,7 +10,20 @@ Built with Node.js 24, TypeScript, and the Apify SDK using HTTP requests over th
 
 The input form is ready to run without editing: it collects one Mumbai property-for-sale listing from MagicBricks through the recommended Residential India proxy. Click **Start**, inspect the clean dataset record, and then increase the result limit or change the portal, city, transaction type, or filters.
 
-If you already filtered a search on MagicBricks or 99acres, paste the complete results-page URL in **Exact portal search**. That keeps the portal's locality, BHK, property type, furnishing, budget, and posted-by filters.
+If you already filtered a search on MagicBricks or 99acres, paste the complete results-page URL in **Exact portal search**. That keeps the portal's locality, BHK, property type, furnishing, budget, and posted-by filters. You can also paste individual listing or project pages (for example, to track the asking price of specific properties) and new-projects pages; each is read once.
+
+### How City-field entries are searched
+
+Each entry goes through the same location search that MagicBricks' own search box uses, so the Actor searches what the portal itself understands:
+
+- Known cities (Mumbai, Bengaluru, Delhi, Bokaro Steel City, ...) are searched directly, without a lookup.
+- A locality typed on its own ("Kokapet", "Greater Noida West", "Hinjewadi Phase 1") is searched in its city with the portal's spelling of the locality. A "Locality, City" entry keeps your city.
+- A project name ("Lodha Amara") searches the project's locality.
+- A 6-digit PIN code is looked up in India Post's public PIN-code directory and searched as its locality or district city.
+- A state ("Maharashtra") is searched in its main property market (Mumbai). A misspelt city ("Banglore") is searched under the closest city only when the portal has no match for the text.
+- An entry that cannot be searched ("India") is skipped and named in the status message; the other entries still run. A run fails only when no entry can be searched.
+
+`RUN_SUMMARY.locationResolutions` lists every entry that was changed, with what was searched and why. Rows keep your original text in `cityQuery`.
 
 A URL already on page 5 starts at page 5 and continues to page 6, not page 2. Source page numbers are saved with each row. Custom 99acres searches allow one bounded extra page to cover shorter result pages; all searches remain capped at 20 pages per URL. Invalid or conflicting page values are rejected before source access.
 
@@ -94,7 +107,7 @@ Cost-control tips:
 | `searchUrls` | array | no | `[]` | Up to 10 full MagicBricks or 99acres property results URLs, including 99acres commercial and plot searches. Preserves portal filters, paginates toward `maxResults`, and overrides the simple source/city search. |
 | `source` | string | yes | `magicbricks` | Which portal to scrape: `both`, `magicbricks`, or `99acres`. |
 | `transactionType` | string | yes | `sale` | Listing type: `sale` or `rent`. |
-| `cities` | array | yes | `["Mumbai"]` | Indian city names, e.g. Mumbai, Bengaluru, Pune, Delhi, Chennai, Hyderabad. To search by PIN code, apply the filter on the portal and paste the results URL. |
+| `cities` | array | yes | `["Mumbai"]` | Cities (Mumbai, Bengaluru, Pune), localities ("Kokapet", "Andheri West, Mumbai"), project names, 6-digit PIN codes or states. Each entry is looked up in MagicBricks' own location search; see "How City-field entries are searched". |
 | `minPrice` | integer | no | none | Optional minimum price in INR. Listings with unknown prices are skipped when a price filter is set. |
 | `maxPrice` | integer | no | none | Optional maximum price in INR. Listings with unknown prices are skipped when a price filter is set. |
 | `maxResults` | integer | yes | `1` | Maximum unique listings to save (1-500). Start with one result. |
@@ -219,8 +232,9 @@ console.log(`Got ${items.length} properties`);
 
 - Many detail fields are conditional: geo coordinates, seller category, RERA ID, floor, balconies, parking, and deposit are only saved when the source publishes them. MagicBricks rarely exposes coordinates, so those may be `null`.
 - Price filtering skips listings with an unknown price, since they cannot be compared.
-- MagicBricks and 99acres can reject datacenter or direct cloud traffic. The default input uses Apify Residential proxy with India targeting. With proxies off, an access rejection or rate limit ends the affected search and the run summary identifies the direct route.
-- Use property results URLs for sales or rentals. MagicBricks new-projects directories have a different format. If a pasted results URL returns HTTP 404 or 410, open a fresh search on the portal and copy its filtered results URL.
+- MagicBricks and 99acres can reject datacenter or direct cloud traffic. The default input uses Apify Residential proxy with India targeting. With proxies off, a rejected first page is retried once through Residential India, and `RUN_SUMMARY.connection` records the fallback.
+- A pasted listing page, project page or new-projects page is read once (no pagination) and saves one record per listing or project. Project records have `propertyType: "Project"` and the project's price range, and are charged like any other saved record. If a pasted results URL returns HTTP 404 or 410, open a fresh search on the portal and copy its filtered results URL.
+- On 99acres a locality narrows nothing: 99acres searches use the city page of the resolved city.
 - Listing availability and prices can change after scraping; verify important decisions against the source page.
 - Pagination is bounded to 20 pages per search. Highly repetitive pages can yield fewer unique records than `maxResults`.
 - The Actor stops a search after two failed pages or an all-duplicate page, rather than repeatedly fetching a blocked/repeated search.

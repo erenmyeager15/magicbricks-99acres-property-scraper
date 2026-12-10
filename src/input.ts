@@ -42,7 +42,9 @@ function cityFromSearchUrl(url: URL, source: Exclude<PropertySource, 'both'>, fa
     const pathMatch = source === '99acres'
         ? decodedPath.match(/-in-([^/]+?)-ffid(?:-|\/|$)/i)
         : decodedPath.match(MAGICBRICKS_CITY_RESULTS_PATH)
-            ?? decodedPath.match(/property-for-(?:sale|rent)-in-([^/?]+)/i);
+            ?? decodedPath.match(/property-for-(?:sale|rent)-in-([^/?]+)/i)
+            ?? decodedPath.match(/^\/new-projects[-/]([a-z][a-z-]*?)(?:-(?:residential|commercial)-projects)?\/?$/i)
+            ?? decodedPath.match(/^\/propertydetails\/.*-in-([a-z][a-z-]*?)(?:&|$)/i);
 
     return pathMatch?.[1] ? titleFromSlug(pathMatch[1]) : fallbackCity;
 }
@@ -72,6 +74,14 @@ export function singlePageKind(url: URL, source: Exclude<PropertySource, 'both'>
     if (/-spid-[a-z]?\d+/.test(path)) return 'listing';
     if (/-npxid-[a-z]?\d+/.test(path)) return 'project';
     return null;
+}
+
+/** MagicBricks /new-projects-Bangalore and 99acres /new-projects-in-mumbai-ffid
+ * (also new-launch, under-construction and ready-to-move) list projects. */
+export function isProjectDirectory(url: URL, source: Exclude<PropertySource, 'both'>): boolean {
+    return source === 'magicbricks'
+        ? /^\/new-projects(?:[-/]|$)/i.test(url.pathname)
+        : /^\/[a-z-]*projects-in-[a-z0-9-]+-ffid(?:-page-\d+)?\/?$/i.test(url.pathname);
 }
 
 function searchUrlSource(url: URL): Exclude<PropertySource, 'both'> | null {
@@ -105,7 +115,20 @@ function searchUrlValue(rawValue: unknown): string | null {
     return null;
 }
 
-function normalizeSearchUrls(value: unknown, fallbackCity: string): SearchUrlDefinition[] {
+/** MagicBricks city landing pages (/property-for-sale-rent-in-Mumbai/residential-real-estate-Mumbai)
+ * are overviews without result cards (live, 10 Dec 2026). Search that city's results instead. */
+export function magicCityLandingSearch(url: URL, fallback: TransactionType): URL | null {
+    let path: string;
+    try { path = decodeURIComponent(url.pathname); } catch { return null; }
+    const city = path.match(/^\/property-for-sale-rent-in-([^/]+)\/(?:premium-)?residential-real-estate(?:-[^/]*)?\/?$/i)?.[1];
+    if (!city?.trim()) return null;
+    const category = url.searchParams.get('category')?.toUpperCase();
+    const type = category === 'R' ? 'rent' : category === 'S' ? 'sale' : fallback;
+    const name = city.replace(/-/g, ' ').replace(/\s+/g, ' ').trim();
+    return new URL(`https://www.magicbricks.com/property-for-${type}/residential-real-estate?cityName=${encodeURIComponent(name)}`);
+}
+
+function normalizeSearchUrls(value: unknown, fallbackCity: string, fallbackTransaction: TransactionType = 'sale'): SearchUrlDefinition[] {
     if (value === undefined || value === null) return [];
     const values = Array.isArray(value) ? value : [value];
     if (values.length > MAX_SEARCH_URLS) invalidInput(`searchUrls supports at most ${MAX_SEARCH_URLS} URLs.`);
@@ -133,14 +156,14 @@ function normalizeSearchUrls(value: unknown, fallbackCity: string): SearchUrlDef
 
         const source = searchUrlSource(url);
         if (!source) invalidInput('Search URL must use magicbricks.com or 99acres.com.');
-        if (source === 'magicbricks' && /^\/new-projects(?:[-/]|$)/i.test(url.pathname)) {
-            invalidInput('This is a MagicBricks new-projects directory. Paste a property sale or rental results URL, or use the City field.');
-        }
-        const pageKind = singlePageKind(url, source);
-        if (pageKind) {
-            invalidInput(`This is a single ${pageKind} page, not a search results page: ${url.origin}${url.pathname}. `
-                + 'Paste the URL of a search results list (for example, after searching a city or locality on the portal), or use the City field.');
-        }
+        if (source === 'magicbricks') url = magicCityLandingSearch(url, fallbackTransaction) ?? url;
+        // /new-projects/Bangalore-Residential-projects has no project list markup
+        // (live, 10 Dec 2026); /new-projects-Bangalore lists the same projects.
+        const residentialProjects = source === 'magicbricks' ? url.pathname.match(/^\/new-projects\/([a-z][a-z-]*?)-residential-projects\/?$/i)?.[1] : undefined;
+        if (residentialProjects) url = new URL(`https://www.magicbricks.com/new-projects-${residentialProjects}`);
+        // Live 10 Dec 2026: listing, project and new-projects pages carry their
+        // data as JSON-LD or page state, so they are read once instead of rejected.
+        const pageKind = singlePageKind(url, source) ?? (isProjectDirectory(url, source) ? 'projects' : undefined);
         searchUrlStartPage(url, source);
 
         url.protocol = 'https:';
@@ -157,6 +180,7 @@ function normalizeSearchUrls(value: unknown, fallbackCity: string): SearchUrlDef
             city,
             citySlug: city.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'custom-search',
             url: normalizedUrl,
+            ...(pageKind ? { pageKind } : {}),
         });
     }
 
@@ -243,10 +267,9 @@ export function normalizeInput(input: ActorInput | null): NormalizedInput {
     const normalizedCities = normalizeCities(hasSuppliedValues(input?.cities) ? input?.cities : input?.city);
     const suppliedSearchUrls = hasSuppliedValues(input?.searchUrls)
         ? input?.searchUrls : input?.searchUrl ?? input?.startUrls;
-    const searchUrls = normalizeSearchUrls(suppliedSearchUrls, normalizedCities[0]);
-    if (searchUrls.length === 0 && normalizedCities.some(city => /^\d{6}$/.test(city))) {
-        invalidInput('The City field needs a city name, such as "Pune". For a PIN-code search, apply the filter on the portal and paste its property results URL.');
-    }
+    // PIN codes, states and unlisted localities in the City field are resolved
+    // per entry by location-resolver.ts, so one of them cannot fail the whole run.
+    const searchUrls = normalizeSearchUrls(suppliedSearchUrls, normalizedCities[0], transactionType);
     const minPrice = normalizeMoneyFilter(input?.minPrice, 'minPrice');
     const maxPrice = normalizeMoneyFilter(input?.maxPrice, 'maxPrice');
 

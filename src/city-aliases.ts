@@ -41,9 +41,11 @@ const NINETY_NINE_ACRES: Record<string, string> = {
     cochin: 'Kochi',
     baroda: 'Vadodara',
     // No Thane or Kalyan city page (404, verified 7 Nov 2026); the Mumbai page
-    // covers the Mumbai metro region.
+    // covers the Mumbai metro region. MagicBricks files Dombivli and Kalyan
+    // under its own "Beyond Thane" city.
     thane: 'Mumbai',
     kalyan: 'Mumbai',
+    'beyond thane': 'Mumbai',
 };
 
 /** Localities people type on their own as a "city". MagicBricks returns HTTP 500
@@ -91,7 +93,7 @@ export interface CitySearch {
  * locality. The last non-state part is the city; an earlier part is the locality. */
 export function parseCityInput(source: 'magicbricks' | '99acres', raw: string): CitySearch {
     const parts = clean(raw).replace(/\b\d{6}\b/g, ' ').split(/\s*[,|/]\s*/)
-        .map(part => clean(part.replace(/\b(?:city|urban|rural|district|dist\.?)\s*$/i, '')))
+        .map(stripAdministrativeSuffix)
         .filter(Boolean);
     let rest = parts.filter((part, index) => index === 0 || !(STATES.has(key(part)) || STATE_CODES.has(key(part))));
     // "Mumbai Maharashtra": drop a trailing state name without a comma.
@@ -166,4 +168,73 @@ export function suggestMagicBricksCity(rawCity: string): string | null {
 
 export function isIndianStateName(raw: string): boolean {
     return STATES.has(key(raw)) && !['goa', 'india', 'ncr', 'delhi ncr'].includes(key(raw));
+}
+
+/** City names MagicBricks links from its own footer (verified 10 Dec 2026 as
+ * property-for-sale-rent-in-<City> pages), on top of the typo-correction list.
+ * Text matching one of these needs no autosuggest lookup. */
+const MAGICBRICKS_FOOTER_CITIES = [
+    'Udupi', 'Belgaum', 'Beyond Thane', 'Ahmadnagar', 'Aluva', 'Badlapur', 'Bareilly', 'Bokaro Steel City',
+    'Chengalpattu', 'Ernakulam', 'Erode', 'Gorakhpur', 'Hosur', 'Kannur', 'Khopoli', 'Kodaikanal', 'Kottayam',
+    'Lonavala', 'Nainital', 'Nanded', 'Navsari', 'Nellore', 'Newtown', 'Ooty', 'Palakkad', 'Patiala',
+    'Rajahmundry', 'Salem', 'Satara', 'Shimla', 'Solapur', 'Thanjavur', 'Thrissur', 'Tirunelveli', 'Tirupati',
+    'Tirupur', 'Tumkur', 'Vapi', 'Vrindavan',
+];
+const PORTAL_CITY_KEYS = new Set([...KNOWN_MAGICBRICKS_CITIES, ...MAGICBRICKS_FOOTER_CITIES].map(key));
+
+/** True when the text (any case) is a MagicBricks city name or a known alias of one. */
+export function isKnownPortalCity(raw: string): boolean {
+    const text = key(raw);
+    return PORTAL_CITY_KEYS.has(text) || Boolean(MAGICBRICKS[text]) || Boolean(NINETY_NINE_ACRES[text]);
+}
+
+/** True when the text is a bare locality from the verified LOCALITY_CITY table. */
+export function isKnownBareLocality(raw: string): boolean {
+    return Boolean(LOCALITY_CITY[key(raw).replace(/\s+(?:east|west)$/, '')]);
+}
+
+/** "Mumbai City" and "Bangalore Urban" are known cities without the suffix.
+ * "Bokaro Steel City" is MagicBricks' own city name and must stay whole. */
+function stripAdministrativeSuffix(part: string): string {
+    const whole = clean(part);
+    const stripped = clean(whole.replace(/\b(?:city|urban|rural|district|dist\.?)\s*$/i, ''));
+    if (!stripped || stripped === whole) return whole;
+    if (!/\bcity\s*$/i.test(whole)) return stripped;
+    return isKnownPortalCity(stripped) || isKnownBareLocality(stripped) ? stripped : whole;
+}
+
+/** A state typed as a city is searched in its main property market. The
+ * record keeps the user's text as cityQuery and RUN_SUMMARY names the city. */
+const STATE_MAIN_CITY: Record<string, string> = {
+    maharashtra: 'Mumbai', karnataka: 'Bangalore', telangana: 'Hyderabad', 'tamil nadu': 'Chennai',
+    'west bengal': 'Kolkata', gujarat: 'Ahmedabad', rajasthan: 'Jaipur', 'uttar pradesh': 'Lucknow',
+    haryana: 'Gurgaon', kerala: 'Kochi', 'madhya pradesh': 'Indore', punjab: 'Mohali',
+    'andhra pradesh': 'Visakhapatnam', odisha: 'Bhubaneswar', orissa: 'Bhubaneswar', bihar: 'Patna',
+    jharkhand: 'Ranchi', chhattisgarh: 'Raipur', uttarakhand: 'Dehradun', assam: 'Guwahati',
+    'himachal pradesh': 'Shimla', 'jammu and kashmir': 'Jammu', delhi: 'New Delhi', ncr: 'New Delhi',
+};
+
+export function stateMainCity(raw: string): string | null {
+    return STATE_MAIN_CITY[key(raw)] ?? null;
+}
+
+/** India Post districts whose names are not MagicBricks city names. */
+const DISTRICT_CITY: Record<string, string> = {
+    'gautam buddha nagar': 'Noida', 'gautam buddh nagar': 'Noida', rangareddy: 'Hyderabad', 'k.v.rangareddy': 'Hyderabad',
+    'k v rangareddy': 'Hyderabad', 'ranga reddy': 'Hyderabad', 'medchal-malkajgiri': 'Hyderabad', 'medchal malkajgiri': 'Hyderabad',
+    'medchal': 'Hyderabad', 'north 24 parganas': 'Kolkata', 'south 24 parganas': 'Kolkata', howrah: 'Kolkata',
+    'mumbai suburban': 'Mumbai', 'mumbai city': 'Mumbai', mumbai: 'Mumbai', raigad: 'Navi Mumbai', 'raigarh(mh)': 'Navi Mumbai',
+    'bengaluru urban': 'Bangalore', 'bangalore urban': 'Bangalore', 'bengaluru rural': 'Bangalore', 'bangalore rural': 'Bangalore',
+    bengaluru: 'Bangalore', bangalore: 'Bangalore', gurugram: 'Gurgaon', kancheepuram: 'Chennai', tiruvallur: 'Chennai',
+    'central delhi': 'New Delhi', 'east delhi': 'New Delhi', 'new delhi': 'New Delhi', 'north delhi': 'New Delhi',
+    'north east delhi': 'New Delhi', 'north west delhi': 'New Delhi', shahdara: 'New Delhi', 'south delhi': 'New Delhi',
+    'south east delhi': 'New Delhi', 'south west delhi': 'New Delhi', 'west delhi': 'New Delhi', 'sas nagar': 'Mohali',
+    'sahibzada ajit singh nagar': 'Mohali', ernakulam: 'Kochi', 'thiruvananthapuram': 'Trivandrum',
+};
+
+export function districtCity(raw: string): string | null {
+    const text = key(raw);
+    if (DISTRICT_CITY[text]) return DISTRICT_CITY[text];
+    const parsed = parseCityInput('magicbricks', raw).city;
+    return isKnownPortalCity(parsed) ? parsed : null;
 }
