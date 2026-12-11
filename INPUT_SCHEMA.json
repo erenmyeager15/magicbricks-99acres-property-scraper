@@ -95,7 +95,7 @@
     "proxyConfiguration": {
       "title": "Proxy configuration",
       "type": "object",
-      "description": "Residential India proxy is preselected because both portals commonly reject datacenter traffic.",
+      "description": "Residential India proxy is preselected because both portals commonly reject datacenter traffic. If you choose no proxy or an Apify datacenter proxy and a portal rejects it, the run switches to Residential India and says so in the status message.",
       "editor": "proxy",
       "default": {
         "useApifyProxy": true,

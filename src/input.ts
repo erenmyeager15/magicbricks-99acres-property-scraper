@@ -6,6 +6,7 @@ import type {
     TransactionType,
 } from './types.js';
 import { PropertyFailureError } from './failures.js';
+import { splitCityList } from './city-aliases.js';
 
 function invalidInput(message: string): never {
     throw new PropertyFailureError({ category: 'INPUT_INVALID', message });
@@ -128,70 +129,102 @@ export function magicCityLandingSearch(url: URL, fallback: TransactionType): URL
     return new URL(`https://www.magicbricks.com/property-for-${type}/residential-real-estate?cityName=${encodeURIComponent(name)}`);
 }
 
-function normalizeSearchUrls(value: unknown, fallbackCity: string, fallbackTransaction: TransactionType = 'sale'): SearchUrlDefinition[] {
+/** One unusable entry no longer fails the others: it is skipped and named in
+ * the notes. Blank list-editor rows are ignored. Only when nothing usable is
+ * left does the first entry's error fail the run, before any request. */
+function normalizeSearchUrls(value: unknown, fallbackCity: string, fallbackTransaction: TransactionType, notes: string[]): SearchUrlDefinition[] {
     if (value === undefined || value === null) return [];
-    const values = Array.isArray(value) ? value : [value];
-    if (values.length > MAX_SEARCH_URLS) invalidInput(`searchUrls supports at most ${MAX_SEARCH_URLS} URLs.`);
+    const values = (Array.isArray(value) ? value : [value]).filter(item => item !== null && item !== undefined
+        && !(typeof searchUrlValue(item) === 'string' && !searchUrlValue(item)!.trim()));
+    if (values.length > MAX_SEARCH_URLS) notes.push(`Searched the first ${MAX_SEARCH_URLS} of ${values.length} search URLs.`);
 
     const seen = new Set<string>();
     const output: SearchUrlDefinition[] = [];
+    const errors: PropertyFailureError[] = [];
 
-    for (const rawValue of values) {
-        const rawUrl = searchUrlValue(rawValue);
-        if (!rawUrl?.trim()) {
-            invalidInput('Each searchUrls item must be a URL string or an object containing a URL string.');
-        }
-        if (rawUrl.length > 2_048) invalidInput('Each searchUrls item must be 2,048 characters or fewer.');
-
-        let url: URL;
+    for (const rawValue of values.slice(0, MAX_SEARCH_URLS)) {
         try {
-            url = new URL(rawUrl.trim());
-        } catch {
-            invalidInput('Invalid search URL. Each searchUrls item must be a complete public portal URL.');
+            const search = normalizeSearchUrl(rawValue, fallbackCity, fallbackTransaction);
+            if (seen.has(search.url)) continue;
+            seen.add(search.url);
+            output.push(search);
+        } catch (error) {
+            if (!(error instanceof PropertyFailureError)) throw error;
+            errors.push(error);
         }
-
-        if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.port) {
-            invalidInput('Search URL must be a standard public HTTPS URL without credentials or a custom port.');
-        }
-
-        const source = searchUrlSource(url);
-        if (!source) invalidInput('Search URL must use magicbricks.com or 99acres.com.');
-        if (source === 'magicbricks') url = magicCityLandingSearch(url, fallbackTransaction) ?? url;
-        // /new-projects/Bangalore-Residential-projects has no project list markup
-        // (live, 10 Dec 2026); /new-projects-Bangalore lists the same projects.
-        const residentialProjects = source === 'magicbricks' ? url.pathname.match(/^\/new-projects\/([a-z][a-z-]*?)-residential-projects\/?$/i)?.[1] : undefined;
-        if (residentialProjects) url = new URL(`https://www.magicbricks.com/new-projects-${residentialProjects}`);
-        // Live 10 Dec 2026: listing, project and new-projects pages carry their
-        // data as JSON-LD or page state, so they are read once instead of rejected.
-        const pageKind = singlePageKind(url, source) ?? (isProjectDirectory(url, source) ? 'projects' : undefined);
-        searchUrlStartPage(url, source);
-
-        url.protocol = 'https:';
-        url.hash = '';
-        const normalizedUrl = url.toString();
-        if (seen.has(normalizedUrl)) continue;
-        seen.add(normalizedUrl);
-
-        const city = cityFromSearchUrl(url, source, fallbackCity);
-
-        output.push({
-            source,
-            transactionType: transactionFromSearchUrl(url, source),
-            city,
-            citySlug: city.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'custom-search',
-            url: normalizedUrl,
-            ...(pageKind ? { pageKind } : {}),
-        });
     }
-
+    if (output.length === 0 && errors.length > 0) throw errors[0];
+    if (errors.length > 0) {
+        notes.push(`Skipped ${errors.length} search URL${errors.length === 1 ? '' : 's'}: ${[...new Set(errors.map(error => error.message))].join(' ')}`);
+    }
     return output;
 }
 
+function normalizeSearchUrl(rawValue: unknown, fallbackCity: string, fallbackTransaction: TransactionType): SearchUrlDefinition {
+    const rawUrl = searchUrlValue(rawValue);
+    if (!rawUrl?.trim()) {
+        invalidInput('Each searchUrls item must be a URL string or an object containing a URL string.');
+    }
+    if (rawUrl.length > 2_048) invalidInput('Each searchUrls item must be 2,048 characters or fewer.');
+
+    // "www.magicbricks.com/..." copied without the scheme is still a portal URL.
+    let text = rawUrl.trim().replace(/^["'<\s]+|["'>\s]+$/g, '');
+    if (/^(?:[a-z0-9-]+\.)?(?:magicbricks|99acres)\.com(?:[/?#]|$)/i.test(text)) text = `https://${text}`;
+    let url: URL;
+    try {
+        url = new URL(text);
+    } catch {
+        invalidInput('Invalid search URL. Each searchUrls item must be a complete public portal URL.');
+    }
+
+    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.port) {
+        invalidInput('Search URL must be a standard public HTTPS URL without credentials or a custom port.');
+    }
+
+    const source = searchUrlSource(url);
+    if (!source) invalidInput('Search URL must use magicbricks.com or 99acres.com.');
+    if (source === 'magicbricks') url = magicCityLandingSearch(url, fallbackTransaction) ?? url;
+    // /new-projects/Bangalore-Residential-projects has no project list markup
+    // (live, 10 Dec 2026); /new-projects-Bangalore lists the same projects.
+    const residentialProjects = source === 'magicbricks' ? url.pathname.match(/^\/new-projects\/([a-z][a-z-]*?)-residential-projects\/?$/i)?.[1] : undefined;
+    if (residentialProjects) url = new URL(`https://www.magicbricks.com/new-projects-${residentialProjects}`);
+    // Live 10 Dec 2026: listing, project and new-projects pages carry their
+    // data as JSON-LD or page state, so they are read once instead of rejected.
+    const pageKind = singlePageKind(url, source) ?? (isProjectDirectory(url, source) ? 'projects' : undefined);
+    searchUrlStartPage(url, source);
+
+    url.protocol = 'https:';
+    url.hash = '';
+    const normalizedUrl = url.toString();
+    const city = cityFromSearchUrl(url, source, fallbackCity);
+
+    return {
+        source,
+        transactionType: transactionFromSearchUrl(url, source),
+        city,
+        citySlug: city.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'custom-search',
+        url: normalizedUrl,
+        ...(pageKind ? { pageKind } : {}),
+    };
+}
+
+const MONEY_UNITS: Record<string, number> = {
+    '': 1, k: 1_000, thousand: 1_000, l: 100_000, lac: 100_000, lacs: 100_000, lakh: 100_000, lakhs: 100_000,
+    cr: 10_000_000, crs: 10_000_000, crore: 10_000_000, crores: 10_000_000,
+};
+
+/** API clients send "50 lakh", "1.5 Cr" or "₹25,000"; the form sends integers. */
 function normalizeMoneyFilter(value: unknown, field: string): number | null {
     if (value === null || value === undefined || value === '') return null;
-    const parsed = typeof value === 'number' ? value : Number(String(value).replace(/,/g, ''));
+    let parsed = NaN;
+    if (typeof value === 'number') parsed = value;
+    else {
+        const text = String(value).toLowerCase().replace(/₹|\binr\b|\brs\.?/g, '').replace(/,/g, '').replace(/\s+/g, ' ').trim();
+        const match = text.match(/^(\d+(?:\.\d+)?)\s*([a-z]*)$/);
+        if (match && MONEY_UNITS[match[2]] !== undefined) parsed = Math.round(Number(match[1]) * MONEY_UNITS[match[2]]);
+    }
     if (!Number.isFinite(parsed) || parsed < 0) {
-        invalidInput(`${field} must be a non-negative INR amount.`);
+        invalidInput(`${field} must be a non-negative INR amount, such as 5000000 or "50 lakh".`);
     }
     return parsed;
 }
@@ -226,20 +259,62 @@ function normalizeProxyConfiguration(input: Record<string, unknown> | undefined)
         }
     }
     if (configuration.useApifyProxy === false) return configuration;
-    return {
-        ...DEFAULT_PROXY,
-        ...configuration,
-    };
+    const groups = requestedApifyGroups(configuration);
+    const hasCountry = configuration.apifyProxyCountry !== undefined || configuration.countryCode !== undefined;
+    if (groups.length === 0) {
+        // Automatic or unset. Apify's automatic pool is datacenter, which both
+        // portals reject with HTTP 403 (verified 11 Dec 2026), so keep Residential.
+        return { ...configuration, useApifyProxy: true, apifyProxyGroups: ['RESIDENTIAL'],
+            apifyProxyCountry: hasCountry ? configuration.apifyProxyCountry ?? configuration.countryCode : 'IN' };
+    }
+    // India is added only for Residential. A datacenter group with country IN
+    // has no IPs: Apify Proxy cancels every request (verified 11 Dec 2026).
+    return { ...configuration, useApifyProxy: true,
+        ...(!hasCountry && groups.some(group => group.toUpperCase() === 'RESIDENTIAL') ? { apifyProxyCountry: 'IN' } : {}) };
 }
 
-function normalizeCities(value: unknown): string[] {
+/** The proxy groups the SDK will use: non-empty legacy `groups` take precedence. */
+export function requestedApifyGroups(configuration: Record<string, unknown> | undefined): string[] {
+    const legacy = Array.isArray(configuration?.groups) && configuration.groups.length > 0 ? configuration.groups : null;
+    const groups = legacy ?? (Array.isArray(configuration?.apifyProxyGroups) ? configuration.apifyProxyGroups : []);
+    return groups.map(group => String(group).trim()).filter(Boolean);
+}
+
+function normalizeCities(value: unknown, notes: string[]): string[] {
     if (value === undefined || value === null) return DEFAULT_CITIES;
     const values = Array.isArray(value) ? value : [value];
-    if (values.some(city => typeof city !== 'string')) invalidInput('cities must contain Indian city names.');
-    const cities = [...new Set(values
-        .map(city => String(city).replace(/\s+/g, ' ').trim())
-        .filter(Boolean))].slice(0, MAX_CITIES);
+    const texts: string[] = [];
+    for (const item of values) {
+        if (typeof item === 'string') texts.push(item);
+        // A PIN code sent as a JSON number by an API client.
+        else if (typeof item === 'number' && Number.isInteger(item) && item >= 100_000 && item <= 999_999) texts.push(String(item));
+        else invalidInput('cities must contain Indian city names.');
+    }
+    const entries: string[] = [];
+    for (const text of texts.flatMap(item => item.split(/[\r\n;]+/))) {
+        const entry = text.replace(/\s+/g, ' ').trim();
+        if (!entry) continue;
+        const parts = splitCityList(entry);
+        if (parts.length > 1) notes.push(`Searched "${entry}" as ${parts.length} separate cities.`);
+        entries.push(...parts);
+    }
+    const unique = [...new Set(entries)];
+    if (unique.length > MAX_CITIES) notes.push(`Searched the first ${MAX_CITIES} of ${unique.length} cities.`);
+    const cities = unique.slice(0, MAX_CITIES);
     return cities.length ? cities : DEFAULT_CITIES;
+}
+
+/** "MagicBricks", "99Acres" or "Both portals" from API clients and AI agents. */
+function normalizeSource(value: unknown): PropertySource {
+    const text = typeof value === 'string' ? value.toLowerCase().replace(/[^a-z0-9]/g, '') : '';
+    if (/^(?:99acres?|ninetynineacres)(?:com)?$/.test(text)) return '99acres';
+    if (/^(?:both|bothportals|all|allportals|magicbricks(?:and)?99acres|99acres(?:and)?magicbricks)$/.test(text)) return 'both';
+    return 'magicbricks';
+}
+
+function normalizeTransaction(value: unknown): TransactionType {
+    const text = typeof value === 'string' ? value.toLowerCase().replace(/[^a-z]/g, '') : '';
+    return /^(?:r|rent|rental|rentals|lease|forrent|tolet)$/.test(text) ? 'rent' : 'sale';
 }
 
 function hasSuppliedValues(value: unknown): boolean {
@@ -257,27 +332,30 @@ export function normalizeInput(input: ActorInput | null): NormalizedInput {
         && (typeof input.proxyConfiguration !== 'object' || Array.isArray(input.proxyConfiguration))) {
         invalidInput('proxyConfiguration must be a proxy configuration object.');
     }
-    const source: PropertySource = ['magicbricks', '99acres', 'both'].includes(input?.source ?? '')
-        ? input?.source as PropertySource
-        : 'magicbricks';
-    const transactionType = input?.transactionType === 'rent' ? 'rent' : 'sale';
+    const notes: string[] = [];
+    const source = normalizeSource(input?.source);
+    const transactionType = normalizeTransaction(input?.transactionType);
     if (input?.city !== undefined && input.city !== null && typeof input.city !== 'string') {
         invalidInput('city must be an Indian city name.');
     }
-    const normalizedCities = normalizeCities(hasSuppliedValues(input?.cities) ? input?.cities : input?.city);
+    const normalizedCities = normalizeCities(hasSuppliedValues(input?.cities) ? input?.cities : input?.city, notes);
     const suppliedSearchUrls = hasSuppliedValues(input?.searchUrls)
         ? input?.searchUrls : input?.searchUrl ?? input?.startUrls;
     // PIN codes, states and unlisted localities in the City field are resolved
     // per entry by location-resolver.ts, so one of them cannot fail the whole run.
-    const searchUrls = normalizeSearchUrls(suppliedSearchUrls, normalizedCities[0], transactionType);
-    const minPrice = normalizeMoneyFilter(input?.minPrice, 'minPrice');
-    const maxPrice = normalizeMoneyFilter(input?.maxPrice, 'maxPrice');
+    const searchUrls = normalizeSearchUrls(suppliedSearchUrls, normalizedCities[0], transactionType, notes);
+    let minPrice = normalizeMoneyFilter(input?.minPrice, 'minPrice');
+    let maxPrice = normalizeMoneyFilter(input?.maxPrice, 'maxPrice');
 
     if (minPrice !== null && maxPrice !== null && minPrice > maxPrice) {
-        invalidInput('minPrice cannot be greater than maxPrice.');
+        // The two fields were filled the wrong way round; the range itself is clear.
+        [minPrice, maxPrice] = [maxPrice, minPrice];
+        notes.push(`minPrice was greater than maxPrice, so the two were swapped: INR ${minPrice} to INR ${maxPrice}.`);
     }
 
-    const requestedMaxResults = Number(input?.maxResults ?? input?.maxItems ?? 1);
+    const rawMaxResults = input?.maxResults ?? input?.maxItems ?? 1;
+    const requestedMaxResults = typeof rawMaxResults === 'number' ? rawMaxResults
+        : Number.parseInt(String(rawMaxResults).replace(/[,\s]/g, ''), 10);
     const maxResults = Number.isFinite(requestedMaxResults)
         ? Math.min(Math.max(Math.floor(requestedMaxResults), 1), MAX_RESULTS)
         : 1;
@@ -302,5 +380,6 @@ export function normalizeInput(input: ActorInput | null): NormalizedInput {
         proxyConfiguration: normalizeProxyConfiguration(input?.proxyConfiguration),
         monitorStoreName,
         priceChangeThresholdPercent,
+        inputNotes: notes,
     };
 }

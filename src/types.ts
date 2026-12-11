@@ -29,6 +29,8 @@ export interface NormalizedInput {
     proxyConfiguration?: Record<string, unknown>;
     monitorStoreName: string | null;
     priceChangeThresholdPercent: number;
+    /** How input was read when it was not used exactly as given (skipped entries, split lists, swapped prices). */
+    inputNotes?: string[];
 }
 
 /** A pasted URL that is not a results list: one listing, one project, or a

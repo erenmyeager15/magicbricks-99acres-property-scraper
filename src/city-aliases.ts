@@ -81,6 +81,90 @@ const STATE_CODES = new Set(['mp', 'up', 'mh', 'ka', 'tn', 'ap', 'hp', 'wb', 'gj
 const clean = (value: string) => value.replace(/\s+/g, ' ').trim();
 const key = (value: string) => clean(value).toLowerCase();
 
+/** City, state and country names typed in Indian scripts. Both portals search
+ * Latin names only: MagicBricks answers "मुंबई" with HTTP 500. Lower-case
+ * targets are states, so "मुंबई, महाराष्ट्र" drops the state like its Latin form. */
+const NATIVE_NAMES: Record<string, string> = Object.fromEntries(Object.entries({
+    Mumbai: ['मुंबई', 'मुम्बई', 'बम्बई', 'बंबई', 'મુંબઈ'],
+    'Navi Mumbai': ['नवी मुंबई', 'नवी मुम्बई'],
+    Thane: ['ठाणे', 'थाने'],
+    Pune: ['पुणे', 'पूना'],
+    Delhi: ['दिल्ली', 'नई दिल्ली', 'নয়াদিল্লি', 'দিল্লি', 'ਦਿੱਲੀ'],
+    Bangalore: ['बेंगलुरु', 'बेंगलूरु', 'बैंगलोर', 'बंगलौर', 'बेंगलौर', 'ಬೆಂಗಳೂರು'],
+    Hyderabad: ['हैदराबाद', 'హైదరాబాద్'],
+    Chennai: ['चेन्नई', 'சென்னை'],
+    Kolkata: ['कोलकाता', 'कलकत्ता', 'কলকাতা'],
+    Ahmedabad: ['अहमदाबाद', 'અમદાવાદ'],
+    Surat: ['सूरत', 'સુરત'],
+    Vadodara: ['वडोदरा', 'વડોદરા'],
+    Rajkot: ['राजकोट', 'રાજકોટ'],
+    Gandhinagar: ['गांधीनगर', 'ગાંધીનગર'],
+    Jaipur: ['जयपुर'],
+    Lucknow: ['लखनऊ'],
+    Kanpur: ['कानपुर'],
+    Noida: ['नोएडा', 'नोयडा'],
+    'Greater Noida': ['ग्रेटर नोएडा'],
+    Gurgaon: ['गुड़गांव', 'गुड़गाँव', 'गुरुग्राम'],
+    Ghaziabad: ['गाज़ियाबाद', 'गाजियाबाद'],
+    Faridabad: ['फरीदाबाद', 'फ़रीदाबाद'],
+    Indore: ['इंदौर'],
+    Bhopal: ['भोपाल'],
+    Nagpur: ['नागपुर'],
+    Nashik: ['नाशिक', 'नासिक'],
+    Aurangabad: ['औरंगाबाद'],
+    Kolhapur: ['कोल्हापुर', 'कोल्हापूर'],
+    Kalyan: ['कल्याण'],
+    Vasai: ['वसई'],
+    Chandigarh: ['चंडीगढ़', 'ਚੰਡੀਗੜ੍ਹ'],
+    Mohali: ['मोहाली', 'ਮੋਹਾਲੀ'],
+    Ludhiana: ['लुधियाना', 'ਲੁਧਿਆਣਾ'],
+    Amritsar: ['अमृतसर', 'ਅੰਮ੍ਰਿਤਸਰ'],
+    Dehradun: ['देहरादून'],
+    Patna: ['पटना'],
+    Ranchi: ['रांची', 'राँची'],
+    Raipur: ['रायपुर'],
+    Varanasi: ['वाराणसी', 'बनारस'],
+    Allahabad: ['प्रयागराज', 'इलाहाबाद'],
+    Agra: ['आगरा'],
+    Meerut: ['मेरठ'],
+    Jodhpur: ['जोधपुर'],
+    Udaipur: ['उदयपुर'],
+    Jabalpur: ['जबलपुर'],
+    Gwalior: ['ग्वालियर'],
+    Jamshedpur: ['जमशेदपुर'],
+    Guwahati: ['गुवाहाटी', 'গুৱাহাটী', 'গুয়াহাটি'],
+    Siliguri: ['सिलीगुड़ी', 'শিলিগুড়ি'],
+    Bhubaneswar: ['भुवनेश्वर', 'ଭୁବନେଶ୍ୱର'],
+    Goa: ['गोवा'],
+    Kochi: ['कोच्चि', 'കൊച്ചി'],
+    Trivandrum: ['तिरुवनंतपुरम', 'തിരുവനന്തപുരം'],
+    Coimbatore: ['कोयंबटूर', 'கோயம்புத்தூர்'],
+    Madurai: ['मदुरै', 'மதுரை'],
+    Mysore: ['मैसूर', 'ಮೈಸೂರು'],
+    Mangalore: ['मंगलौर', 'ಮಂಗಳೂರು'],
+    Visakhapatnam: ['विशाखापत्तनम', 'విశాఖపట్నం'],
+    Vijayawada: ['विजयवाड़ा', 'విజయవాడ'],
+    maharashtra: ['महाराष्ट्र'],
+    karnataka: ['कर्नाटक', 'ಕರ್ನಾಟಕ'],
+    'tamil nadu': ['तमिलनाडु', 'தமிழ்நாடு'],
+    telangana: ['तेलंगाना', 'తెలంగాణ'],
+    gujarat: ['गुजरात', 'ગુજરાત'],
+    rajasthan: ['राजस्थान'],
+    'uttar pradesh': ['उत्तर प्रदेश'],
+    'west bengal': ['पश्चिम बंगाल', 'পশ্চিমবঙ্গ'],
+    kerala: ['केरल', 'കേരളം'],
+    'madhya pradesh': ['मध्य प्रदेश'],
+    punjab: ['पंजाब', 'ਪੰਜਾਬ'],
+    haryana: ['हरियाणा'],
+    bihar: ['बिहार'],
+    india: ['भारत'],
+}).flatMap(([name, natives]) => natives.map(native => [native.normalize('NFC'), name])));
+
+/** The Latin name for a city or state typed in an Indian script; other text unchanged. */
+export function nativeName(part: string): string {
+    return NATIVE_NAMES[clean(part).normalize('NFC')] ?? part;
+}
+
 export interface CitySearch {
     /** City name as the portal expects it. */
     city: string;
@@ -93,7 +177,7 @@ export interface CitySearch {
  * locality. The last non-state part is the city; an earlier part is the locality. */
 export function parseCityInput(source: 'magicbricks' | '99acres', raw: string): CitySearch {
     const parts = clean(raw).replace(/\b\d{6}\b/g, ' ').split(/\s*[,|/]\s*/)
-        .map(stripAdministrativeSuffix)
+        .map(part => stripAdministrativeSuffix(nativeName(part)))
         .filter(Boolean);
     let rest = parts.filter((part, index) => index === 0 || !(STATES.has(key(part)) || STATE_CODES.has(key(part))));
     // "Mumbai Maharashtra": drop a trailing state name without a comma.
@@ -231,6 +315,25 @@ const DISTRICT_CITY: Record<string, string> = {
     'south east delhi': 'New Delhi', 'south west delhi': 'New Delhi', 'west delhi': 'New Delhi', 'sas nagar': 'Mohali',
     'sahibzada ajit singh nagar': 'Mohali', ernakulam: 'Kochi', 'thiruvananthapuram': 'Trivandrum',
 };
+
+/** "Mumbai, Pune, Delhi" in one entry means three cities, not a locality
+ * "Mumbai" inside "Delhi". Split only when every part (states and "India"
+ * dropped) is a known portal city; parts naming the same city collapse to one.
+ * "Andheri West, Mumbai" and "Mumbai, Maharashtra" stay whole. */
+export function splitCityList(raw: string): string[] {
+    const parts = clean(raw).split(/\s*[,|/]\s*/).map(part => clean(part)).filter(Boolean);
+    const places = parts.filter(part => {
+        const name = key(stripAdministrativeSuffix(nativeName(part)));
+        return !(STATES.has(name) || STATE_CODES.has(name));
+    });
+    if (places.length < 2 || !places.every(part => isKnownPortalCity(stripAdministrativeSuffix(nativeName(part))))) return [clean(raw)];
+    const byCity = new Map<string, string>();
+    for (const part of places) {
+        const city = key(parseCityInput('magicbricks', part).city);
+        if (!byCity.has(city)) byCity.set(city, part);
+    }
+    return [...byCity.values()];
+}
 
 export function districtCity(raw: string): string | null {
     const text = key(raw);

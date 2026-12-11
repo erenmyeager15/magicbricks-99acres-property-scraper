@@ -182,7 +182,10 @@ export async function resolveLocationInput(raw: string, lookup: LocationLookup |
 
     const parsed = parseCityInput('magicbricks', input);
     const knownCity = isKnownPortalCity(parsed.city);
-    if (!parsed.locality && knownCity) return unchanged('static');
+    // "मुंबई" is searched as "Mumbai"; Latin text keeps its own spelling.
+    if (!parsed.locality && knownCity) {
+        return /[^\x00-\x7F]/.test(input) ? { input, searchText: parsed.city, method: 'static', note: null } : unchanged('static');
+    }
     if (parsed.locality && isKnownBareLocality(input)) return unchanged('static');
     const stateCity = parsed.locality ? null : stateMainCity(parsed.city);
     if (stateCity) {

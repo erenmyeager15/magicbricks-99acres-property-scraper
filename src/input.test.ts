@@ -149,11 +149,10 @@ test('cleans cities, clamps limits, and completes partial proxy input', () => {
     });
 });
 
-test('rejects inverted price ranges before scraping', () => {
-    assert.throws(
-        () => normalizeInput({ minPrice: 5_000_000, maxPrice: 1_000_000 }),
-        /minPrice cannot be greater than maxPrice/,
-    );
+test('an inverted price range is swapped and noted instead of failing the run', () => {
+    const input = normalizeInput({ minPrice: 5_000_000, maxPrice: 1_000_000 });
+    assert.deepEqual([input.minPrice, input.maxPrice], [1_000_000, 5_000_000]);
+    assert.match(input.inputNotes!.join(' '), /minPrice was greater than maxPrice, so the two were swapped/);
 });
 
 test('preserves explicit proxy-off input', () => {
@@ -179,6 +178,24 @@ test('an empty custom-proxy editor list does not bypass the recommended Apify ro
         useApifyProxy: false, proxyUrls: [],
     } }).proxyConfiguration, { useApifyProxy: false });
     assert.throws(() => normalizeInput({ proxyConfiguration: { proxyUrls: [] } }), /explicit useApifyProxy choice/);
+});
+
+test('a datacenter proxy choice keeps its own country instead of India, which has no datacenter IPs', async () => {
+    // Live 11 Dec 2026: groups-BUYPROXIES94952,country-IN is cancelled by Apify Proxy on every request.
+    const datacenter = normalizeInput({ proxyConfiguration: { useApifyProxy: true, apifyProxyGroups: ['BUYPROXIES94952'] } }).proxyConfiguration!;
+    assert.deepEqual(datacenter, { useApifyProxy: true, apifyProxyGroups: ['BUYPROXIES94952'] });
+    const username = new URL((await new ProxyConfiguration({ ...datacenter, password: 'offline-test' }).newUrl())!).username;
+    assert.match(username, /groups-BUYPROXIES94952/);
+    assert.doesNotMatch(username, /country-/);
+    assert.deepEqual(normalizeInput({ proxyConfiguration: { useApifyProxy: true, apifyProxyGroups: ['BUYPROXIES94952'], apifyProxyCountry: 'US' } })
+        .proxyConfiguration, { useApifyProxy: true, apifyProxyGroups: ['BUYPROXIES94952'], apifyProxyCountry: 'US' });
+    // Automatic (no groups) and Residential without a country keep the recommended route.
+    for (const configuration of [{ useApifyProxy: true }, { useApifyProxy: true, apifyProxyGroups: [] }, { useApifyProxy: true, apifyProxyGroups: ['RESIDENTIAL'] }]) {
+        assert.deepEqual(normalizeInput({ proxyConfiguration: configuration }).proxyConfiguration,
+            { useApifyProxy: true, apifyProxyGroups: ['RESIDENTIAL'], apifyProxyCountry: 'IN' }, JSON.stringify(configuration));
+    }
+    assert.deepEqual(normalizeInput({ proxyConfiguration: { useApifyProxy: true, apifyProxyGroups: ['RESIDENTIAL'], apifyProxyCountry: 'US' } })
+        .proxyConfiguration, { useApifyProxy: true, apifyProxyGroups: ['RESIDENTIAL'], apifyProxyCountry: 'US' });
 });
 
 test('a real custom proxy is preserved without adding incompatible Apify defaults', () => {

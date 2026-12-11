@@ -15,6 +15,14 @@ function listings(ids: number[], price = '85 Lakh'): string {
         + `<div>INR ${price} Carpet Area 1000 sqft Bathroom 2 Furnished Posted by Owner</div></div>`).join('');
 }
 
+function acresListings(ids: number[]): string {
+    return `<script type="application/ld+json">${JSON.stringify(ids.map(id => ({
+        '@type': 'Apartment', name: `2 BHK Flat ${id} Pune`,
+        url: `https://www.99acres.com/2-bhk-flat-in-pune-1000-sq-ft-spid-${id}`,
+        offers: { price: 8500000, priceCurrency: 'INR' }, floorSize: { value: 1000, unitText: 'sqft' },
+    })))}</script>`;
+}
+
 function harness(pages: Array<string | Error>, budget = Infinity) {
     let remaining = budget;
     const rows: PropertyRecord[] = [];
@@ -363,6 +371,73 @@ for (const [status, body] of [
         assert.equal((check.summary().connection as Record<string, unknown>).effective, 'recommended-residential-in');
     });
 }
+
+test('a datacenter proxy rejected by the portal falls back once to Residential India without same-route retries', async () => {
+    const check = harness([]);
+    const configurations: unknown[] = [];
+    const created: Array<{ newUrl: () => Promise<string> }> = [];
+    check.runtime.createProxy = async configuration => {
+        configurations.push(configuration);
+        const proxy = { newUrl: async () => 'http://127.0.0.1:9999' };
+        created.push(proxy);
+        return proxy;
+    };
+    const routes: string[] = [];
+    let retries = 0;
+    check.runtime.fetchPage = (url, proxy, options) => {
+        const route = proxy === created[0] ? 'datacenter' : 'residential';
+        routes.push(route);
+        return fetchHtml(url, proxy, options, {
+            // Live 11 Dec 2026: both portals answer Apify datacenter IPs with a short HTTP 403.
+            fetch: (async () => (route === 'datacenter' ? new Response('<html>Access Denied</html>', { status: 403 })
+                : new Response(listings([1, 2])))) as typeof fetch,
+            delay: async () => { retries += 1; },
+        });
+    };
+    await scrapeProperties({ maxResults: 2, proxyConfiguration: { useApifyProxy: true, apifyProxyGroups: ['BUYPROXIES94952'] } }, check.runtime);
+    assert.deepEqual(routes, ['datacenter', 'residential']);
+    assert.equal(retries, 0, 'a known-rejected route is not retried on the same route');
+    assert.deepEqual(configurations, [
+        { useApifyProxy: true, apifyProxyGroups: ['BUYPROXIES94952'] },
+        { useApifyProxy: true, apifyProxyGroups: ['RESIDENTIAL'], apifyProxyCountry: 'IN' },
+    ]);
+    assert.equal(check.rows.length, 2);
+    assert.equal(check.summary().failedPages, 0);
+    const connection = check.summary().connection as Record<string, unknown>;
+    assert.deepEqual([connection.requested, connection.effective, connection.residentialFallbackUsed, connection.residentialFallbackReason],
+        ['custom-proxy', 'recommended-residential-in', true, 'datacenter proxy rejected (HTTP 403)']);
+    assert.match(check.statuses.at(-1)!, /rejected the selected proxy setting, so this run used the recommended Residential India proxy/);
+});
+
+test('a datacenter proxy one portal accepts and the other rejects switches the rest of the run', async () => {
+    // Live 11 Dec 2026: MagicBricks accepted a datacenter IP that 99acres answered with HTTP 403.
+    const check = harness([]);
+    const created: Array<{ newUrl: () => Promise<string> }> = [];
+    check.runtime.createProxy = async () => { const proxy = { newUrl: async () => 'http://127.0.0.1:9999' }; created.push(proxy); return proxy; };
+    const routes: string[] = [];
+    check.runtime.fetchPage = (url, proxy, options) => {
+        const route = `${url.includes('99acres') ? '99acres' : 'magicbricks'}:${proxy === created[0] ? 'datacenter' : 'residential'}`;
+        routes.push(route);
+        return fetchHtml(url, proxy, options, {
+            fetch: (async () => (route === '99acres:datacenter' ? new Response('Forbidden', { status: 403 })
+                : new Response(url.includes('99acres') ? acresListings([7]) : listings([1])))) as typeof fetch,
+            delay: async () => {},
+        });
+    };
+    await scrapeProperties({ source: 'both', cities: ['Pune'], maxResults: 2,
+        proxyConfiguration: { useApifyProxy: true, apifyProxyGroups: ['BUYPROXIES94952'] } }, check.runtime);
+    assert.deepEqual(routes, ['magicbricks:datacenter', '99acres:datacenter', '99acres:residential']);
+    assert.deepEqual(check.rows.map(row => row.source), ['magicbricks', '99acres']);
+    assert.equal(check.summary().failedPages, 0);
+});
+
+test('a datacenter proxy the portal accepts is kept', async () => {
+    const check = harness([listings([1])]);
+    await scrapeProperties({ maxResults: 1, proxyConfiguration: { useApifyProxy: true, apifyProxyGroups: ['BUYPROXIES94952'] } }, check.runtime);
+    assert.equal(check.rows.length, 1);
+    assert.equal(check.counts().proxyCalls, 1);
+    assert.equal((check.summary().connection as Record<string, unknown>).residentialFallbackUsed, false);
+});
 
 test('a blocked Residential India fallback still fails with the portal rejection', async () => {
     const check = harness([]);

@@ -426,7 +426,7 @@ const INVALID_INPUTS: Array<{ name: string; input: unknown }> = [
     { name: 'conflicting page', input: { searchUrls: ['https://www.99acres.com/property-in-mumbai-ffid-page-5?page=6'] } },
     { name: 'unsafe monitor name', input: { monitorStoreName: '../../private-value' } },
     { name: 'invalid threshold', input: { priceChangeThresholdPercent: -1 } },
-    { name: 'reversed price range', input: { minPrice: 200, maxPrice: 100 } },
+    { name: 'unreadable price', input: { minPrice: 'fifty lakh' } },
 ];
 for (const tier of TIERS) for (const scenario of INVALID_INPUTS) {
     test(`invalid-input preflight ${tier.name}: ${scenario.name}`, async () => {
