@@ -490,7 +490,7 @@ test('mixed failures beyond the diagnostic cap are not misreported as one HTTP c
     check.runtime.fetchPage = async () => {
         pages += 1;
         throw new PropertyFailureError(pages <= 20
-            ? { category: 'SOURCE_HTTP', message: 'HTTP 403', httpStatus: 403, attempts: 3 }
+            ? { category: 'SOURCE_HTTP', message: 'HTTP 503', httpStatus: 503, attempts: 3 }
             : { category: 'REQUEST_TIMEOUT', message: 'The property request timed out.', attempts: 3 });
     };
     await assert.rejects(scrapeProperties({ source: 'both', maxResults: 100,
@@ -502,9 +502,9 @@ test('mixed failures beyond the diagnostic cap are not misreported as one HTTP c
         assert.equal(error.info.attempts, undefined);
         return true;
     });
-    assert.equal(pages, 24);
+    assert.equal(pages, 44);
     assert.equal((check.summary().failedPageDiagnostics as unknown[]).length, 20);
-    assert.deepEqual(check.summary().failureCategories, { SOURCE_HTTP: 20, REQUEST_TIMEOUT: 4 });
+    assert.deepEqual(check.summary().failureCategories, { SOURCE_HTTP: 20, REQUEST_TIMEOUT: 24 });
 });
 
 test('permanent proxy authentication failure stops all remaining cities and portals', async () => {
@@ -777,3 +777,25 @@ test('automatic proxy input reaches SDK unchanged and source refusal is not retr
         assert.equal(check.rows.length, 0);
     }
 });
+
+for (const [status, body] of [[403, 'Forbidden'], [429, 'Rate limited'], [200, '<html>Access denied captcha</html>']] as const) {
+    test('source refusal '+status+' stops all its remaining cities but preserves the other portal', async () => {
+        const check = harness([]);
+        const requests: string[] = [];
+        check.runtime.fetchPage = (url, proxy, options) => fetchHtml(url, proxy, options, {
+            fetch: (async () => {
+                const source = url.includes('99acres') ? '99acres' : 'magicbricks';
+                requests.push(source);
+                return source === '99acres' ? new Response(acresListings([42])) : new Response(body, { status });
+            }) as typeof fetch,
+            delay: async () => {},
+        });
+        await scrapeProperties({ source: 'both', cities: ['Mumbai', 'Pune'], maxResults: 8 }, check.runtime);
+        assert.equal(requests.filter(source => source === 'magicbricks').length, 1);
+        assert.ok(requests.some(source => source === '99acres'));
+        assert.ok(check.rows.length > 0 && check.rows.every(row => row.source === '99acres'));
+        assert.deepEqual(check.summary().sourcesStoppedOnAccessRefusal, ['magicbricks']);
+        assert.ok(Number(check.summary().skippedJobsAfterSourceRefusal) > 0);
+        assert.equal(check.summary().failedPages, 1);
+    });
+}

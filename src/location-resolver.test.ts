@@ -338,3 +338,21 @@ test('postcode and subsequent suggestion lookup both keep the explicitly selecte
     assert.deepEqual(selected, choice);
     assert.equal(check.rows.length, 2);
 });
+
+for (const status of [403, 429, 407]) for (const kind of ['suggest', 'pin']) {
+    test('cancel failure must not hide HTTP '+status+' during '+kind, async () => {
+        let requests = 0;
+        const fakeFetch = (async () => {
+            requests += 1;
+            return new Response(new ReadableStream<Uint8Array>({
+                cancel: () => Promise.reject(new Error('synthetic body close failure')),
+            }), { status });
+        }) as typeof fetch;
+        const proxy = { newUrl: async () => 'http://127.0.0.1:9999' };
+        const result = kind === 'pin' ? fetchPincodeLookup('560001', proxy, fakeFetch)
+            : fetchLocationSuggestions('Kokapet', proxy, fakeFetch);
+        await assert.rejects(result, error => error instanceof PropertyFailureError
+            && error.info.httpStatus === status && error.stopRun);
+        assert.equal(requests, 1);
+    });
+}

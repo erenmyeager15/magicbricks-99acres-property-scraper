@@ -72,7 +72,8 @@ async function fetchLookupJson(url: string, proxy: PageProxy, headers: Record<st
             } catch (error) { throw propertyFailure(error, 'PROXY_CONFIGURATION', attempt); }
             const response = await request(url, { headers, dispatcher, signal: createRequestSignal(LOOKUP_TIMEOUT_MS) });
             if (!response.ok) {
-                await response.body?.cancel();
+                try { await response.body?.cancel(); }
+                catch { /* cleanup must not obscure the original HTTP failure */ }
                 const auth = [407, 597].includes(response.status);
                 const refused = [403, 429].includes(response.status);
                 throw new PropertyFailureError({ category: auth ? 'PROXY_AUTHENTICATION' : 'SOURCE_HTTP',
@@ -180,6 +181,8 @@ export async function scrapeProperties(rawInput: ActorInput, runtime: PropertySc
     const sourceCounts = new Map<string, number>();
     const attemptedSources = new Set<string>();
     const exhaustedSearches = new Set<string>();
+    const refusedSources = new Set<Exclude<PropertySource, 'both'>>();
+    let skippedJobsAfterSourceRefusal = 0;
     let pushed = 0;
     let processedPages = 0;
     let failedPages = 0;
@@ -263,6 +266,7 @@ export async function scrapeProperties(rawInput: ActorInput, runtime: PropertySc
         if (pushed >= input.maxResults || spendingLimitReached || fatalBillingError || fatalProxyError) break;
 
         const searchKey = job.searchKey;
+        if (refusedSources.has(job.source)) { skippedJobsAfterSourceRefusal += 1; continue; }
         if (exhaustedSearches.has(searchKey)) continue;
         const chargeableCount = remainingPropertyCount(runtime);
         if (chargeableCount === 0) {
@@ -390,6 +394,7 @@ export async function scrapeProperties(rawInput: ActorInput, runtime: PropertySc
             if (failedPageDiagnostics.length < 20) failedPageDiagnostics.push({ ...failure.info, source: job.source, page: job.page,
                 ...(job.isCustomUrl ? {} : { city: job.city }) });
             if (failure.stopRun) fatalProxyError = failure;
+            if (isSourceAccessRejection(failure.info)) refusedSources.add(job.source);
             searchFailures.set(searchKey, (searchFailures.get(searchKey) ?? 0) + 1);
             if (shouldStopFailedSearch(searchFailures.get(searchKey)!)
                 || isSourceAccessRejection(failure.info)
@@ -432,7 +437,7 @@ export async function scrapeProperties(rawInput: ActorInput, runtime: PropertySc
             input.maxResults,
             spendingLimitReached,
             fatalBillingError,
-            jobs.slice(jobIndex + 1).some(next => !exhaustedSearches.has(next.searchKey)),
+            jobs.slice(jobIndex + 1).some(next => !refusedSources.has(next.source) && !exhaustedSearches.has(next.searchKey)),
         )) {
             await runtime.wait(randomInt(400, 900));
         }
@@ -446,6 +451,7 @@ export async function scrapeProperties(rawInput: ActorInput, runtime: PropertySc
         resultLimitReached: pushed >= input.maxResults,
         requestedSources: sources, sourcesWithSavedListings: [...sourceCounts.keys()],
         failedSearches: searchFailures.size, repeatedSearchPages: repeatedPages.size,
+        sourcesStoppedOnAccessRefusal: [...refusedSources], skippedJobsAfterSourceRefusal,
         earlyStoppedPages, earlyStoppedSourcePages, primary99StatePages,
         decodedHtmlBytesRead, requestAttempts, failureCategories, failedPageDiagnostics,
         connection: {
