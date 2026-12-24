@@ -3,7 +3,7 @@ import test from 'node:test';
 import { Response, type fetch } from 'undici';
 import { parseCityInput } from './city-aliases.js';
 import { chooseMagicLocation, parseMagicSuggestions, parsePincodeLookup, resolveLocationInput, type LocationLookup } from './location-resolver.js';
-import { buildJobs, fetchHtml, scrapeProperties, type PropertyScrapeRuntime } from './routes.js';
+import { buildJobs, fetchHtml, fetchLocationSuggestions, fetchPincodeLookup, scrapeProperties, type PropertyScrapeRuntime } from './routes.js';
 import { normalizeInput } from './input.js';
 import { PropertyFailureError } from './failures.js';
 import type { PropertyRecord } from './types.js';
@@ -250,12 +250,12 @@ test('an unsearchable entry is skipped and named while the other cities still ru
     assert.equal(only.summary().stopReason, 'INPUT_INVALID');
 });
 
-test('a rejected no-proxy lookup is retried once through Residential India', async () => {
+test('a failed direct location lookup never initializes a paid route', async () => {
     const check = harness({ direct: true, failDirectLookup: true });
     await scrapeProperties(check.input(['Kokapet']), check.runtime);
-    assert.deepEqual(check.lookups, [{ text: 'Kokapet', proxied: false }, { text: 'Kokapet', proxied: true }]);
-    assert.deepEqual(check.proxies, [{ useApifyProxy: true, apifyProxyGroups: ['RESIDENTIAL'], apifyProxyCountry: 'IN' }]);
-    assert.match(check.urls[0], /cityName=Hyderabad&Locality=Kokapet/);
+    assert.deepEqual(check.lookups, [{ text: 'Kokapet', proxied: false }]);
+    assert.deepEqual(check.proxies, []);
+    assert.equal((check.summary().connection as { effective: string }).effective, 'direct');
 });
 
 test('known cities make no lookup request', async () => {
@@ -263,4 +263,78 @@ test('known cities make no lookup request', async () => {
     await scrapeProperties(check.input(['Pune', 'Mumbai, Maharashtra']), check.runtime);
     assert.deepEqual(check.lookups, []);
     assert.deepEqual(check.summary().locationResolutions, []);
+});
+
+for (const unset of [undefined, '', '   '] as const) {
+    test(`a configured location proxy returning ${JSON.stringify(unset)} must not send direct traffic`, async () => {
+        let requests = 0;
+        let selections = 0;
+        const fakeFetch = (async () => {
+            requests += 1;
+            return new Response('{}');
+        }) as typeof fetch;
+        // Test the actual lookup path without portal access or real credentials.
+        await assert.rejects(fetchLocationSuggestions('Kokapet', { newUrl: async () => {
+            selections += 1;
+            return unset as string;
+        } }, fakeFetch), error => error instanceof PropertyFailureError
+            && error.info.category === 'PROXY_CONFIGURATION');
+        assert.equal(selections, 1);
+        assert.equal(requests, 0);
+    });
+}
+
+test('the caller can explicitly use a direct location lookup', async () => {
+    let requests = 0;
+    const fakeFetch = (async (_url, options: { dispatcher?: unknown }) => {
+        assert.equal(options.dispatcher, undefined);
+        requests += 1;
+        return new Response('{}');
+    }) as typeof fetch;
+    assert.deepEqual(await fetchLocationSuggestions('Kokapet', undefined, fakeFetch), {});
+    assert.equal(requests, 1);
+});
+
+test('postcode lookup uses the chosen proxy, including the blank-proxy fail-closed check', async () => {
+    let requests = 0;
+    const fakeFetch = (async (_url, options: { dispatcher?: unknown }) => {
+        assert.ok(options.dispatcher);
+        requests += 1;
+        return new Response('{}');
+    }) as typeof fetch;
+    assert.deepEqual(await fetchPincodeLookup('560001', { newUrl: async () => 'http://127.0.0.1:9999' }, fakeFetch), {});
+    await assert.rejects(fetchPincodeLookup('560001', { newUrl: async () => '' }, fakeFetch),
+        error => error instanceof PropertyFailureError && error.info.category === 'PROXY_CONFIGURATION');
+    assert.equal(requests, 1);
+});
+
+test('location lookup rejects proxy auth once, without replacing the selected route', async () => {
+    let requests = 0;
+    const fakeFetch = (async () => { requests += 1; return new Response('Forbidden', { status: 407 }); }) as typeof fetch;
+    await assert.rejects(fetchLocationSuggestions('Kokapet', { newUrl: async () => 'http://127.0.0.1:9999' }, fakeFetch),
+        error => error instanceof PropertyFailureError && error.stopRun && error.info.category === 'PROXY_AUTHENTICATION');
+    assert.equal(requests, 1);
+});
+
+test('location verification pages are terminal and never retried', async () => {
+    let requests = 0;
+    const fakeFetch = (async () => { requests += 1; return new Response('<html>Access denied captcha</html>'); }) as typeof fetch;
+    await assert.rejects(fetchLocationSuggestions('Kokapet', { newUrl: async () => 'http://127.0.0.1:9999' }, fakeFetch),
+        error => error instanceof PropertyFailureError && error.stopRun && error.info.category === 'SOURCE_BLOCKED');
+    assert.equal(requests, 1);
+});
+
+test('postcode and subsequent suggestion lookup both keep the explicitly selected route', async () => {
+    const check = harness();
+    let selected: unknown;
+    const proxy = { newUrl: async () => 'http://127.0.0.1:9999' };
+    check.runtime.createProxy = async configuration => { selected=configuration; return proxy; };
+    check.runtime.fetchPincode = async (_pin, used) => {
+        assert.equal(used, proxy);
+        return [{ Status: 'Success', PostOffice: [{ Name: 'Thane', District: 'Thane' }] }];
+    };
+    const choice = { useApifyProxy: true, apifyProxyGroups: [] };
+    await scrapeProperties({ ...check.input(['400601']), proxyConfiguration: choice }, check.runtime);
+    assert.deepEqual(selected, choice);
+    assert.equal(check.rows.length, 2);
 });

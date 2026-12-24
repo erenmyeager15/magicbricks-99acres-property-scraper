@@ -33,7 +33,6 @@ type ProxyConfiguration = Awaited<ReturnType<typeof Actor.createProxyConfigurati
 type PageProxy = Pick<NonNullable<ProxyConfiguration>, 'newUrl'> | undefined;
 type ConnectionPath = 'recommended-residential-in' | 'direct' | 'custom-proxy';
 type ObservedConnection = ConnectionPath | 'not-established';
-const RESIDENTIAL_INDIA_PROXY = { useApifyProxy: true, apifyProxyGroups: ['RESIDENTIAL'], apifyProxyCountry: 'IN' } as const;
 type AnyObject = Record<string, unknown>;
 type StateListing = Omit<Partial<PropertyRecord>, 'area'> & {
     area?: { value: number | null; unit: string | null };
@@ -52,27 +51,46 @@ export interface PropertyScrapeRuntime {
     /** MagicBricks autosuggest JSON for City-field text. Absent: static tables only. */
     fetchLocationSuggestions?(text: string, proxy: PageProxy): Promise<unknown>;
     /** India Post JSON for a 6-digit PIN code. Absent: PIN codes cannot be resolved. */
-    fetchPincode?(pin: string): Promise<unknown>;
+    fetchPincode?(pin: string, proxy: PageProxy): Promise<unknown>;
 }
 
 const LOOKUP_TIMEOUT_MS = 15_000;
 const LOOKUP_MAX_BYTES = 1024 * 1024;
 
-async function fetchLookupJson(url: string, proxy: PageProxy, headers: Record<string, string>): Promise<unknown> {
+async function fetchLookupJson(url: string, proxy: PageProxy, headers: Record<string, string>,
+    request: typeof fetch = fetch): Promise<unknown> {
     let lastError: unknown;
     for (let attempt = 1; attempt <= 2; attempt += 1) {
         let dispatcher: Dispatcher | undefined;
         try {
-            const proxyUrl = proxy ? await proxy.newUrl() : undefined;
-            dispatcher = proxyUrl ? new ProxyAgent(proxyUrl) : undefined;
-            const response = await fetch(url, { headers, dispatcher, signal: createRequestSignal(LOOKUP_TIMEOUT_MS) });
+            try {
+                const proxyUrl = proxy ? await proxy.newUrl() : undefined;
+                if (proxy && (typeof proxyUrl !== 'string' || !proxyUrl.trim())) {
+                    throw new Error('Configured proxy returned no URL');
+                }
+                dispatcher = proxyUrl ? new ProxyAgent(proxyUrl) : undefined;
+            } catch (error) { throw propertyFailure(error, 'PROXY_CONFIGURATION', attempt); }
+            const response = await request(url, { headers, dispatcher, signal: createRequestSignal(LOOKUP_TIMEOUT_MS) });
             if (!response.ok) {
                 await response.body?.cancel();
-                throw new Error(`Location lookup returned HTTP ${response.status}`);
+                const auth = [407, 597].includes(response.status);
+                const refused = [403, 429].includes(response.status);
+                throw new PropertyFailureError({ category: auth ? 'PROXY_AUTHENTICATION' : 'SOURCE_HTTP',
+                    message: `Location lookup returned HTTP ${response.status}`,
+                    httpStatus: response.status, attempts: attempt }, !auth && !refused && isRetryableHttpStatus(response.status), auth || refused);
             }
-            return JSON.parse(await readBoundedResponseText(response, LOOKUP_MAX_BYTES));
+            const text = await readBoundedResponseText(response, LOOKUP_MAX_BYTES);
+            try { return JSON.parse(text); }
+            catch (error) {
+                if (looksBlocked(text)) throw new PropertyFailureError({ category: 'SOURCE_BLOCKED',
+                    message: 'Location lookup returned a verification page.', attempts: attempt }, false, true);
+                throw error;
+            }
         } catch (error) {
-            lastError = error;
+            const failure = propertyFailure(error, 'NETWORK_ERROR', attempt);
+            if (failure.stopRun) throw failure;
+            lastError = failure;
+            if (!failure.retryable) break;
         } finally {
             try { await dispatcher?.destroy(); } catch { /* cleanup only */ }
         }
@@ -97,43 +115,34 @@ const actorRuntime: PropertyScrapeRuntime = {
     fetchPincode: fetchPincodeLookup,
 };
 
-export function fetchLocationSuggestions(text: string, proxy: PageProxy): Promise<unknown> {
+export function fetchLocationSuggestions(text: string, proxy: PageProxy, request: typeof fetch = fetch): Promise<unknown> {
     return fetchLookupJson(`${MAGICBRICKS_AUTOSUGGEST_URL}${encodeURIComponent(text)}`, proxy, {
         ...REQUEST_HEADERS, accept: 'application/json, text/javascript, */*; q=0.01',
         'x-requested-with': 'XMLHttpRequest', referer: 'https://www.magicbricks.com/',
-    });
+    }, request);
 }
 
-export function fetchPincodeLookup(pin: string): Promise<unknown> {
-    return fetchLookupJson(`${INDIA_POST_PINCODE_URL}${encodeURIComponent(pin)}`, undefined, {
+export function fetchPincodeLookup(pin: string, proxy: PageProxy, request: typeof fetch = fetch): Promise<unknown> {
+    return fetchLookupJson(`${INDIA_POST_PINCODE_URL}${encodeURIComponent(pin)}`, proxy, {
         accept: 'application/json', 'user-agent': REQUEST_HEADERS['user-agent'],
-    });
+    }, request);
 }
 
-/** Resolve every City-field entry once. Lookups follow the run's connection;
- * a lookup rejected on the no-proxy or datacenter route is retried once through
- * Residential India, the same rule page requests follow. */
+/** Location suggestions use only the connection selected by the caller. */
 async function resolveCityInputs(input: NormalizedInput, runtime: PropertyScrapeRuntime, proxy: PageProxy,
-    direct: boolean, allowLookups: boolean): Promise<Map<string, LocationResolution>> {
+    allowLookups: boolean): Promise<Map<string, LocationResolution>> {
     const resolutions = new Map<string, LocationResolution>();
     if (input.searchUrls.length > 0) return resolutions;
-    let fallbackProxy: PageProxy;
     const suggest = runtime.fetchLocationSuggestions;
     const lookup: LocationLookup | null = allowLookups && suggest ? {
-        suggest: async text => {
-            try { return await suggest(text, proxy); }
-            catch (error) {
-                if (!direct) throw error;
-                fallbackProxy ??= await runtime.createProxy({ ...RESIDENTIAL_INDIA_PROXY });
-                if (!fallbackProxy) throw error;
-                return suggest(text, fallbackProxy);
-            }
-        },
-        ...(runtime.fetchPincode ? { pincode: (pin: string) => runtime.fetchPincode!(pin) } : {}),
+        suggest: text => suggest(text, proxy),
+        ...(runtime.fetchPincode ? { pincode: (pin: string) => runtime.fetchPincode!(pin, proxy) } : {}),
     } : null;
     const cache = new Map<string, Promise<LocationSuggestion[]>>();
     for (const city of input.cities) {
-        const resolution = await resolveLocationInput(city, lookup, cache);
+        const resolution: LocationResolution = !allowLookups && /^\d{6}$/.test(city.replace(/\s+/g, ''))
+            ? { input: city, searchText: null, method: 'unresolved', note: 'PIN-code lookup deferred: spending limit reached.' }
+            : await resolveLocationInput(city, lookup, cache);
         resolutions.set(city, resolution);
         if (resolution.method !== 'static' || resolution.note) {
             log.info('Resolved City-field entry', { input: resolution.input, searched: resolution.searchText, method: resolution.method });
@@ -180,10 +189,6 @@ export async function scrapeProperties(rawInput: ActorInput, runtime: PropertySc
     const requestedConnection = connectionPath(input.proxyConfiguration);
     const datacenterRoute = isApifyDatacenterRoute(input.proxyConfiguration);
     let effectiveConnection: ObservedConnection = 'not-established';
-    // Live 6 Dec 2026: with the proxy switched off MagicBricks answers HTTP 403.
-    // Switch once to the recommended Residential India route instead of failing.
-    let activeConnection: ConnectionPath = requestedConnection;
-    let residentialFallback: { used: boolean; reason: string | null } = { used: false, reason: null };
     if (!spendingLimitReached && requestedConnection !== 'direct') {
         try {
             proxyConfiguration = await runtime.createProxy(input.proxyConfiguration);
@@ -205,24 +210,36 @@ export async function scrapeProperties(rawInput: ActorInput, runtime: PropertySc
             throw failure;
         }
     }
-    const resolutions = await resolveCityInputs(input, runtime, proxyConfiguration,
-        requestedConnection === 'direct' || datacenterRoute, !spendingLimitReached);
+    let resolutions: Map<string, LocationResolution>;
+    try { resolutions = await resolveCityInputs(input, runtime, proxyConfiguration, !spendingLimitReached); }
+    catch (error) {
+        const failure = propertyFailure(error, 'UNKNOWN');
+        const reason = failure.info.category.startsWith('PROXY_') ? 'PROXY_CONFIGURATION_FAILURE' : 'SOURCE_FAILURE';
+        await saveRunSummary(runtime, {
+            ...preflightFailureSummary(reason, failure.info, sources),
+            connection: { requested: requestedConnection, effective: 'not-established',
+                directFallbackUsed: false, directFallbackSucceeded: null, directFallbackReason: null,
+                residentialFallbackUsed: false, residentialFallbackReason: null },
+        }, failure);
+        try { await runtime.setStatus(failure.message); }
+        catch { log.warning('Location failure status could not be updated.', { category: failure.info.category }); }
+        throw failure;
+    }
     const inputNotes = input.inputNotes ?? [];
     const locationResolutions = [...resolutions.values()].filter(item => item.method !== 'static' || item.note)
         .map(item => ({ input: item.input, searched: item.searchText, method: item.method, note: item.note }));
     const unresolvedInputs = [...resolutions.values()].filter(item => item.searchText === null);
     const jobs = buildJobs(input, configuredSources, resolutions);
-    if (jobs.length === 0) {
+    const deferredPin = spendingLimitReached && unresolvedInputs.some(item =>
+        /^\d{6}$/.test(item.input.replace(/\s+/g, '')));
+    if (jobs.length === 0 && !deferredPin) {
         const failure = new PropertyFailureError({ category: 'INPUT_INVALID',
             message: `${unresolvedInputs.map(item => item.note).filter(Boolean).join(' ') || 'No searchable city was supplied.'} No listings were saved and none were charged.` });
         await saveRunSummary(runtime, { ...preflightFailureSummary('INPUT_INVALID', failure.info, sources), locationResolutions, inputNotes }, failure);
         throw failure;
     }
-    // The route the user chose is known to be rejected until the Residential fallback takes over.
-    const rejectedRoute = () => activeConnection === 'direct' || (datacenterRoute && !residentialFallback.used);
-    const runNotes = () => [...inputNotes, ...locationResolutions.map(item => item.note),
-        ...(residentialFallback.used && activeConnection === 'recommended-residential-in'
-            ? ['The portal rejected the selected proxy setting, so this run used the recommended Residential India proxy.'] : [])]
+    const stopSearchOnMaintenance = requestedConnection === 'direct' || datacenterRoute;
+    const runNotes = () => [...inputNotes, ...locationResolutions.map(item => item.note)]
         .filter((note): note is string => Boolean(note));
     let fatalBillingError: Error | null = null;
     let fatalProxyError: PropertyFailureError | null = null;
@@ -279,7 +296,6 @@ export async function scrapeProperties(rawInput: ActorInput, runtime: PropertySc
                 return canonical99;
             };
             const fetchOptions: FetchHtmlOptions = {
-                failFastOnRejection: rejectedRoute(),
                 validate: html => {
                     parsedRecords = job.pageKind ? parseKindPage(html, job)
                         : job.source === 'magicbricks' ? parseMagicBricks(html, job) : parse99Acres(html, job, current99State(html));
@@ -297,7 +313,7 @@ export async function scrapeProperties(rawInput: ActorInput, runtime: PropertySc
                     requestAttempts += 1;
                     // A retry is a fresh response, not a continuation of prior state.
                     canonical99 = null;
-                    effectiveConnection = activeConnection;
+                    effectiveConnection = requestedConnection;
                 },
             };
             await runtime.fetchPage(job.url, proxyConfiguration, fetchOptions);
@@ -371,13 +387,13 @@ export async function scrapeProperties(rawInput: ActorInput, runtime: PropertySc
             failedPages += 1;
             const failure = propertyFailure(error);
             failureCategories[failure.info.category] = (failureCategories[failure.info.category] ?? 0) + 1;
-            const diagnosticRecorded = failedPageDiagnostics.length < 20;
-            if (diagnosticRecorded) failedPageDiagnostics.push({ ...failure.info, source: job.source, page: job.page,
+            if (failedPageDiagnostics.length < 20) failedPageDiagnostics.push({ ...failure.info, source: job.source, page: job.page,
                 ...(job.isCustomUrl ? {} : { city: job.city }) });
             if (failure.stopRun) fatalProxyError = failure;
             searchFailures.set(searchKey, (searchFailures.get(searchKey) ?? 0) + 1);
             if (shouldStopFailedSearch(searchFailures.get(searchKey)!)
-                || (rejectedRoute() && isSourceAccessRejection(failure.info))
+                || isSourceAccessRejection(failure.info)
+                || (stopSearchOnMaintenance && failure.info.category === 'SOURCE_MAINTENANCE')
                 || (job.isCustomUrl && isMissingSearchPage(failure.info.httpStatus))
                 // Page 1 of a city search answered "unknown city" (99acres 404, MagicBricks 500
                 // after retries): later pages of the same search cannot exist either.
@@ -391,34 +407,6 @@ export async function scrapeProperties(rawInput: ActorInput, runtime: PropertySc
                 page: job.page,
                 ...failure.info,
             });
-            // Live 6 Dec 2026: without a proxy MagicBricks also serves a fake maintenance page.
-            // Live 11 Dec 2026: both portals answer Apify datacenter IPs with HTTP 403, but not
-            // always together (MagicBricks accepted a datacenter IP that 99acres rejected), so
-            // the first rejection on any page switches the rest of the run.
-            if (rejectedRoute() && !residentialFallback.used
-                && (isSourceAccessRejection(failure.info) || failure.info.category === 'SOURCE_MAINTENANCE')) {
-                residentialFallback = { used: true, reason: `${activeConnection === 'direct' ? 'no-proxy access' : 'datacenter proxy'} rejected (HTTP ${failure.info.httpStatus ?? failure.info.category})` };
-                try {
-                    const fallbackProxy = await runtime.createProxy({ ...RESIDENTIAL_INDIA_PROXY });
-                    if (fallbackProxy) {
-                        proxyConfiguration = fallbackProxy;
-                        activeConnection = 'recommended-residential-in';
-                        failedPages -= 1;
-                        failureCategories[failure.info.category] -= 1;
-                        if (failureCategories[failure.info.category] === 0) delete failureCategories[failure.info.category];
-                        if (diagnosticRecorded) failedPageDiagnostics.pop();
-                        // Only this search was stopped by the rejection; searches that
-                        // ended for other reasons (empty, unknown city) stay ended.
-                        searchFailures.delete(searchKey);
-                        exhaustedSearches.delete(searchKey);
-                        jobs.splice(jobIndex + 1, 0, job);
-                        log.warning(`The portal rejected the ${residentialFallback.reason?.startsWith('datacenter') ? 'datacenter proxy' : 'no-proxy access'}; retrying through the recommended Residential India proxy.`);
-                        continue;
-                    }
-                } catch (proxyError) {
-                    log.warning('Residential India fallback could not be configured.', { error: propertyFailure(proxyError, 'PROXY_CONFIGURATION').message });
-                }
-            }
             // A misspelt city ("Banglore") gets MagicBricks HTTP 500 / 99acres 404.
             // Only then, retry this search once under the closest known city.
             const corrected = correctedCityJobs(jobs, jobIndex, failure.info.httpStatus);
@@ -466,8 +454,8 @@ export async function scrapeProperties(rawInput: ActorInput, runtime: PropertySc
             directFallbackUsed: false,
             directFallbackSucceeded: null,
             directFallbackReason: null,
-            residentialFallbackUsed: residentialFallback.used,
-            residentialFallbackReason: residentialFallback.reason,
+            residentialFallbackUsed: false,
+            residentialFallbackReason: null,
         },
         terminalFailure: terminalFailure?.info ?? null,
         locationResolutions,
@@ -615,7 +603,7 @@ function zeroOutputFailure(categories: Record<string, number>, diagnostics: Arra
         advice = 'The portal rate-limited this request. Wait before starting another run.';
     } else if (blocked) {
         advice = connection === 'direct'
-            ? 'The portal rejected no-proxy access. Select Residential India or your permitted Indian proxy if you want to run with a proxy.'
+            ? 'The portal declined direct access. The Actor kept your connection setting and did not switch to a paid route.'
             : 'The portal rejected the configured route. Check proxy access and wait before another run.';
     } else if (category === 'SOURCE_MAINTENANCE') {
         advice = 'The portal returned maintenance pages. Wait until source access recovers.';
@@ -666,7 +654,7 @@ function isMissingSearchPage(status: number | undefined): boolean {
 export function isApifyDatacenterRoute(proxyConfiguration: Record<string, unknown> | undefined): boolean {
     if (!proxyConfiguration || proxyConfiguration.useApifyProxy === false || Array.isArray(proxyConfiguration.proxyUrls)) return false;
     const groups = requestedApifyGroups(proxyConfiguration);
-    return groups.length > 0 && !groups.some(group => group.toUpperCase() === 'RESIDENTIAL');
+    return !groups.some(group => group.toUpperCase() === 'RESIDENTIAL');
 }
 
 function connectionPath(proxyConfiguration: Record<string, unknown> | undefined): ConnectionPath {
@@ -917,17 +905,13 @@ export async function readBoundedResponseText(
 type FetchHtmlOptions = ResponseReadOptions & {
     validate?: (html: string) => ReturnType<typeof classifyPropertyPage>;
     onRequestAttempt?: () => void;
-    /** A route known to be rejected (no proxy, Apify datacenter): a block or rate
-     * limit ends the page at once so the Residential fallback can take over. */
-    failFastOnRejection?: boolean;
 };
 
 // Injectable transport keeps recovery tests offline and exercises the production retry loop.
 export async function fetchHtml(url: string, proxyConfiguration: Pick<NonNullable<ProxyConfiguration>, 'newUrl'> | undefined,
     options: FetchHtmlOptions = {}, transport = { fetch, delay }): Promise<string> {
     let lastError: PropertyFailureError | null = null;
-    // A rotating proxy may get a clean IP on the next attempt; a known-rejected route will not.
-    const rotatesOnRejection = Boolean(proxyConfiguration) && !options.failFastOnRejection;
+    // Explicit refusal or verification is terminal. Retry only transient failures.
 
     for (let attempt = 1; attempt <= MAX_REQUEST_ATTEMPTS; attempt += 1) {
         let dispatcher: Dispatcher | undefined;
@@ -954,7 +938,7 @@ export async function fetchHtml(url: string, proxyConfiguration: Pick<NonNullabl
                 catch { log.warning('Could not cancel the rejected property response body.'); }
                 const proxyAuth = [407, 597].includes(response.status);
                 const retryable = isRetryableHttpStatus(response.status)
-                    && (rotatesOnRejection || (response.status !== 403 && response.status !== 429));
+                    && response.status !== 403 && response.status !== 429;
                 throw new PropertyFailureError({ category: proxyAuth ? 'PROXY_AUTHENTICATION' : 'SOURCE_HTTP',
                     message: proxyAuth ? `Proxy authorization failed (HTTP ${response.status}); check configured proxy access.` : `HTTP ${response.status}`,
                     httpStatus: response.status, attempts: attempt }, retryable, proxyAuth);
@@ -976,7 +960,7 @@ export async function fetchHtml(url: string, proxyConfiguration: Pick<NonNullabl
                 throw new PropertyFailureError({ category: state === 'maintenance' ? 'SOURCE_MAINTENANCE'
                     : state === 'blocked' ? 'SOURCE_BLOCKED' : 'SOURCE_UNRECOGNIZED',
                     message: `${state === 'maintenance' ? 'Source returned a maintenance page instead of property listings' : `Property response ${state}`} (HTTP ${response.status}, ${Buffer.byteLength(html)} decoded bytes, attempt ${attempt}/${MAX_REQUEST_ATTEMPTS})`,
-                    httpStatus: response.status, attempts: attempt }, state !== 'blocked' || rotatesOnRejection);
+                    httpStatus: response.status, attempts: attempt }, state !== 'blocked');
             }
 
             return html;

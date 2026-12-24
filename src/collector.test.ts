@@ -352,7 +352,7 @@ for (const [status, body] of [
     [200, '<html>Access denied captcha</html>'],
     [200, '<html><body>We are under maintenance. Please check back soon.</body></html>'],
 ] as const) {
-    test(`direct HTTP ${status} ${body.slice(0, 24)} rejection retries once through Residential India`, async () => {
+    test(`direct HTTP ${status} ${body.slice(0, 24)} rejection preserves the caller-selected direct connection`, async () => {
         const check = harness([]);
         const routes: string[] = [];
         check.runtime.fetchPage = (url, proxy, options) => {
@@ -363,16 +363,19 @@ for (const [status, body] of [
                 delay: async () => { if (!body.includes('maintenance')) assert.fail('unexpected retry on the blocked direct route'); },
             });
         };
-        await scrapeProperties({ maxResults: 2, proxyConfiguration: { useApifyProxy: false } }, check.runtime);
-        assert.deepEqual(routes.slice(0, 2), ['direct', 'proxy']);
-        assert.equal(check.rows.length, 2);
-        assert.equal(check.summary().failedPages, 0);
-        assert.equal((check.summary().connection as Record<string, unknown>).residentialFallbackUsed, true);
-        assert.equal((check.summary().connection as Record<string, unknown>).effective, 'recommended-residential-in');
+        await assert.rejects(scrapeProperties({ maxResults: 2, proxyConfiguration: { useApifyProxy: false } }, check.runtime),
+            error => error instanceof PropertyFailureError && error.info.httpStatus === status);
+        assert.deepEqual(routes, ['direct']);
+        assert.equal(check.counts().proxyCalls, 0);
+        assert.equal(check.rows.length, 0);
+        assert.equal(check.summary().failedPages, 1);
+        const connection = check.summary().connection as Record<string, unknown>;
+        assert.deepEqual([connection.effective, connection.residentialFallbackUsed, connection.residentialFallbackReason],
+            ['direct', false, null]);
     });
 }
 
-test('a datacenter proxy rejected by the portal falls back once to Residential India without same-route retries', async () => {
+test('a datacenter rejection cannot change the requested connection or produce a charge', async () => {
     const check = harness([]);
     const configurations: unknown[] = [];
     const created: Array<{ newUrl: () => Promise<string> }> = [];
@@ -394,22 +397,19 @@ test('a datacenter proxy rejected by the portal falls back once to Residential I
             delay: async () => { retries += 1; },
         });
     };
-    await scrapeProperties({ maxResults: 2, proxyConfiguration: { useApifyProxy: true, apifyProxyGroups: ['BUYPROXIES94952'] } }, check.runtime);
-    assert.deepEqual(routes, ['datacenter', 'residential']);
-    assert.equal(retries, 0, 'a known-rejected route is not retried on the same route');
-    assert.deepEqual(configurations, [
-        { useApifyProxy: true, apifyProxyGroups: ['BUYPROXIES94952'] },
-        { useApifyProxy: true, apifyProxyGroups: ['RESIDENTIAL'], apifyProxyCountry: 'IN' },
-    ]);
-    assert.equal(check.rows.length, 2);
-    assert.equal(check.summary().failedPages, 0);
+    await assert.rejects(scrapeProperties({ maxResults: 2, proxyConfiguration: { useApifyProxy: true, apifyProxyGroups: ['BUYPROXIES94952'] } }, check.runtime),
+        error => error instanceof PropertyFailureError && error.info.httpStatus === 403);
+    assert.deepEqual(configurations, [{ useApifyProxy: true, apifyProxyGroups: ['BUYPROXIES94952'] }]);
+    assert.deepEqual(routes, ['datacenter']);
+    assert.equal(check.rows.length, 0);
+    assert.equal(retries, 0);
+    assert.equal(check.summary().failedPages, 1);
     const connection = check.summary().connection as Record<string, unknown>;
-    assert.deepEqual([connection.requested, connection.effective, connection.residentialFallbackUsed, connection.residentialFallbackReason],
-        ['custom-proxy', 'recommended-residential-in', true, 'datacenter proxy rejected (HTTP 403)']);
-    assert.match(check.statuses.at(-1)!, /rejected the selected proxy setting, so this run used the recommended Residential India proxy/);
+    assert.deepEqual([connection.effective, connection.residentialFallbackUsed, connection.residentialFallbackReason],
+        [connection.requested, false, null]);
 });
 
-test('a datacenter proxy one portal accepts and the other rejects switches the rest of the run', async () => {
+test('partial success preserves the selected route and records the other portal failure', async () => {
     // Live 11 Dec 2026: MagicBricks accepted a datacenter IP that 99acres answered with HTTP 403.
     const check = harness([]);
     const created: Array<{ newUrl: () => Promise<string> }> = [];
@@ -426,9 +426,10 @@ test('a datacenter proxy one portal accepts and the other rejects switches the r
     };
     await scrapeProperties({ source: 'both', cities: ['Pune'], maxResults: 2,
         proxyConfiguration: { useApifyProxy: true, apifyProxyGroups: ['BUYPROXIES94952'] } }, check.runtime);
-    assert.deepEqual(routes, ['magicbricks:datacenter', '99acres:datacenter', '99acres:residential']);
-    assert.deepEqual(check.rows.map(row => row.source), ['magicbricks', '99acres']);
-    assert.equal(check.summary().failedPages, 0);
+    assert.deepEqual(routes, ['magicbricks:datacenter', '99acres:datacenter']);
+    assert.equal(created.length, 1);
+    assert.deepEqual(check.rows.map(row => row.source), ['magicbricks']);
+    assert.equal(check.summary().failedPages, 1);
 });
 
 test('a datacenter proxy the portal accepts is kept', async () => {
@@ -439,7 +440,7 @@ test('a datacenter proxy the portal accepts is kept', async () => {
     assert.equal((check.summary().connection as Record<string, unknown>).residentialFallbackUsed, false);
 });
 
-test('a blocked Residential India fallback still fails with the portal rejection', async () => {
+test('a blocked direct route retains the original portal rejection', async () => {
     const check = harness([]);
     check.runtime.fetchPage = (url, proxy, options) => fetchHtml(url, proxy, options, {
         fetch: (async () => new Response('Forbidden', { status: 403 })) as typeof fetch,
@@ -448,7 +449,8 @@ test('a blocked Residential India fallback still fails with the portal rejection
     await assert.rejects(scrapeProperties({ maxResults: 5, proxyConfiguration: { useApifyProxy: false } }, check.runtime),
         error => error instanceof PropertyFailureError && error.info.httpStatus === 403);
     assert.equal(check.rows.length, 0);
-    assert.equal((check.summary().connection as Record<string, unknown>).residentialFallbackUsed, true);
+    assert.equal((check.summary().connection as Record<string, unknown>).residentialFallbackUsed, false);
+    assert.equal(check.counts().proxyCalls, 0);
 });
 for (const [status, searchUrl] of [
     [404, 'https://www.magicbricks.com/commercial-real-estate-for-sale-in-test-city-pppfs'],
@@ -500,9 +502,9 @@ test('mixed failures beyond the diagnostic cap are not misreported as one HTTP c
         assert.equal(error.info.attempts, undefined);
         return true;
     });
-    assert.equal(pages, 44);
+    assert.equal(pages, 24);
     assert.equal((check.summary().failedPageDiagnostics as unknown[]).length, 20);
-    assert.deepEqual(check.summary().failureCategories, { SOURCE_HTTP: 20, REQUEST_TIMEOUT: 24 });
+    assert.deepEqual(check.summary().failureCategories, { SOURCE_HTTP: 20, REQUEST_TIMEOUT: 4 });
 });
 
 test('permanent proxy authentication failure stops all remaining cities and portals', async () => {
@@ -659,7 +661,7 @@ test('an empty portal plus a failed portal is incomplete, not a successful empty
     });
     assert.equal(check.rows.length, 0);
     assert.equal(check.summary().processedPages, 1);
-    assert.equal(check.summary().failedPages, 2);
+    assert.equal(check.summary().failedPages, 1);
     assert.equal(check.summary().stopReason, 'SOURCE_FAILURE');
     assert.equal((check.summary().terminalFailure as { httpStatus: number }).httpStatus, 403);
     assert.equal(check.counts().monitorCalls, 0);
@@ -717,4 +719,61 @@ test('a new watchlist waits briefly for its lock request to reach the queue head
     let calls = 0;
     assert.equal(await lockMonitorWriter(async () => { calls += 1; return { items: [{ id: 'other' }] }; }, 'writer', 3, async () => {}), null);
     assert.equal(calls, 3);
+});
+
+test('zero charge budget defers a well-formed PIN without lookup, request or watchlist update', async () => {
+    const check = harness([], 0);
+    check.runtime.fetchPincode = async () => { throw new Error('unexpected postal lookup'); };
+    check.runtime.fetchLocationSuggestions = async () => { throw new Error('unexpected location lookup'); };
+    await scrapeProperties({ cities: ['560001'], monitorStoreName: 'budget-watch' }, check.runtime);
+    assert.equal(check.summary().stopReason, 'SPENDING_LIMIT');
+    assert.equal(check.summary().terminalFailure, null);
+    assert.equal(check.summary().savedListings, 0);
+    assert.equal(check.urls.length, 0);
+    assert.deepEqual(check.counts(), { proxyCalls: 0, waits: 0, recoveries: 0, monitorCalls: 0 });
+});
+
+test('zero charge budget still rejects a structurally invalid city input', async () => {
+    const check = harness([], 0);
+    await assert.rejects(scrapeProperties({ cities: ['India'] }, check.runtime),
+        error => error instanceof PropertyFailureError && error.info.category === 'INPUT_INVALID');
+    assert.equal(check.urls.length, 0);
+    assert.equal(check.summary().stopReason, 'INPUT_INVALID');
+});
+
+for (const path of ['suggest', 'pin'] as const) {
+    test('terminal proxy failure during '+path+' preflight cannot become a property request or empty success', async () => {
+        const check = harness([]);
+        const fatal = new PropertyFailureError({ category: 'PROXY_AUTHENTICATION', message: 'Safe proxy failure', httpStatus: 407 }, false, true);
+        check.runtime.fetchLocationSuggestions = async () => { if (path === 'suggest') throw fatal; return {}; };
+        check.runtime.fetchPincode = async () => { throw fatal; };
+        await assert.rejects(scrapeProperties({ cities: [path === 'pin' ? '560001' : 'Kokapet'], monitorStoreName: 'budget-watch' }, check.runtime),
+            error => error === fatal);
+        assert.equal(check.summary().stopReason, 'PROXY_CONFIGURATION_FAILURE');
+        assert.equal(check.summary().requestAttempts, 0);
+        assert.equal(check.rows.length, 0);
+        assert.equal(check.urls.length, 0);
+        assert.equal(check.counts().monitorCalls, 0);
+    });
+}
+
+test('automatic proxy input reaches SDK unchanged and source refusal is not retried', async () => {
+    for (const choice of [{ useApifyProxy: true }, { useApifyProxy: true, apifyProxyGroups: [] },
+        { useApifyProxy: true, apifyProxyCountry: 'US' }]) {
+        const check = harness([]);
+        const configurations: unknown[] = [];
+        let requests = 0;
+        check.runtime.createProxy = async cfg => {
+            configurations.push(cfg); return { newUrl: async () => 'http://127.0.0.1:9999' };
+        };
+        check.runtime.fetchPage = (url, proxy, options) => fetchHtml(url, proxy, options, {
+            fetch: (async () => { requests += 1; return new Response('Forbidden', { status: 403 }); }) as typeof fetch,
+            delay: async () => {}
+        });
+        await assert.rejects(scrapeProperties({ maxResults: 2, proxyConfiguration: choice }, check.runtime),
+            error => error instanceof PropertyFailureError && error.info.httpStatus === 403);
+        assert.deepEqual(configurations, [choice]);
+        assert.equal(requests, 1);
+        assert.equal(check.rows.length, 0);
+    }
 });

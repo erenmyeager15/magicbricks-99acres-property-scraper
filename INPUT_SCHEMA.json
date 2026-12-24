@@ -95,7 +95,7 @@
     "proxyConfiguration": {
       "title": "Proxy configuration",
       "type": "object",
-      "description": "Residential India proxy is preselected because both portals commonly reject datacenter traffic. If you choose no proxy or an Apify datacenter proxy and a portal rejects it, the run switches to Residential India and says so in the status message.",
+      "description": "Residential India proxy is preselected because both portals commonly reject datacenter traffic. If the proxy input is omitted, the default is Residential India. Your explicit automatic, regional, custom, or no-proxy selection is retained for property pages, location suggestions and PIN lookups. A rejected connection is reported in RUN_SUMMARY; the Actor never switches to a paid proxy automatically.",
       "editor": "proxy",
       "default": {
         "useApifyProxy": true,

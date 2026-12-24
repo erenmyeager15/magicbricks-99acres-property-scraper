@@ -367,15 +367,15 @@ for (const tier of TIERS) for (const source of SOURCES) for (const transactionTy
 }
 
 const FAILURES = [
-    { name: 'HTTP 403', response: () => new Response('Forbidden', { status: 403 }), category: 'SOURCE_HTTP', attempts: 3 },
-    { name: 'HTTP 429', response: () => new Response('Rate limited', { status: 429 }), category: 'SOURCE_HTTP', attempts: 3 },
+    { name: 'HTTP 403', response: () => new Response('Forbidden', { status: 403 }), category: 'SOURCE_HTTP', attempts: 1 },
+    { name: 'HTTP 429', response: () => new Response('Rate limited', { status: 429 }), category: 'SOURCE_HTTP', attempts: 1 },
     { name: 'HTTP 500', response: () => new Response('Unavailable', { status: 500 }), category: 'SOURCE_HTTP', attempts: 3 },
     { name: 'HTTP 400', response: () => new Response('Bad request', { status: 400 }), category: 'SOURCE_HTTP', attempts: 1 },
     { name: 'HTTP 407', response: () => new Response('Proxy authentication', { status: 407 }), category: 'PROXY_AUTHENTICATION', attempts: 1 },
     { name: 'HTTP 597', response: () => new Response('Proxy authorization', { status: 597 }), category: 'PROXY_AUTHENTICATION', attempts: 1 },
     { name: 'timeout', response: () => Object.assign(new Error('private timeout'), { name: 'TimeoutError' }), category: 'REQUEST_TIMEOUT', attempts: 3 },
     { name: 'network', response: () => new Error('private network error'), category: 'NETWORK_ERROR', attempts: 3 },
-    { name: 'verification', response: () => new Response('<html>Access denied captcha</html>'), category: 'SOURCE_BLOCKED', attempts: 3 },
+    { name: 'verification', response: () => new Response('<html>Access denied captcha</html>'), category: 'SOURCE_BLOCKED', attempts: 1 },
     { name: 'maintenance', response: () => new Response('<html>We are down for maintenance</html>'), category: 'SOURCE_MAINTENANCE', attempts: 3 },
     { name: 'unrecognized', response: () => new Response('<html>Unrecognized private content</html>'), category: 'SOURCE_UNRECOGNIZED', attempts: 3 },
     { name: 'too large', response: () => new Response('', { headers: { 'content-length': String(MAX_HTML_BYTES + 1) } }), category: 'RESPONSE_TOO_LARGE', attempts: 1 },
@@ -410,6 +410,16 @@ for (const tier of TIERS) for (const failure of FAILURES) {
         assert.equal(check.summary().failedPages, 0);
         assert.equal(check.summary().requestAttempts, 2);
     });
+    else if (['HTTP 403', 'HTTP 429', 'verification'].includes(failure.name)) test('explicit refusal never retries '+tier.name+': '+failure.name, async () => {
+        const input = { maxResults: 1 };
+        const check = await matrixHarness(input, tier.micros);
+        check.setResponse((job, attempt) => attempt === 1 ? failure.response() : new Response(pageFixture(job)));
+        await assert.rejects(scrapeProperties(input, check.runtime), error => error instanceof PropertyFailureError && error.info.category === failure.category);
+        assert.equal(check.requests.length, 1);
+        assert.equal(check.rows.length, 0);
+        assert.equal(check.chargeCalls.length, 0);
+        assert.equal(check.counts().recoveries, 0);
+    });
 }
 
 const INVALID_INPUTS: Array<{ name: string; input: unknown }> = [
@@ -417,6 +427,7 @@ const INVALID_INPUTS: Array<{ name: string; input: unknown }> = [
     { name: 'non-string city', input: { city: 123 } },
     { name: 'non-string cities', input: { cities: [123, 'private-value'] } },
     { name: 'non-object proxy', input: { proxyConfiguration: [] } },
+    { name: 'null proxy', input: { proxyConfiguration: null } },
     { name: 'ambiguous empty custom route', input: { proxyConfiguration: { proxyUrls: [] } } },
     { name: 'null custom proxy', input: { proxyConfiguration: { proxyUrls: [null] } } },
     { name: 'unsupported custom route', input: { proxyConfiguration: { proxyUrls: ['socks5://user:private-password@proxy.example:9999'] } } },

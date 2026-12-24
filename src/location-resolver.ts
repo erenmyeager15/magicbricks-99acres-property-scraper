@@ -1,6 +1,11 @@
 import {
     districtCity, isIndianStateName, isKnownBareLocality, isKnownPortalCity, parseCityInput, stateMainCity, suggestMagicBricksCity,
 } from './city-aliases.js';
+import { PropertyFailureError } from './failures.js';
+
+function rethrowTerminal(error: unknown): void {
+    if (error instanceof PropertyFailureError && error.stopRun) throw error;
+}
 
 /** MagicBricks' own search box calls GET /mbutility/homepageAutoSuggest?searchtxt=<text>
  * (mb-home-web.js, verified live 10 Dec 2026). It knows every city, locality and
@@ -199,7 +204,8 @@ export async function resolveLocationInput(raw: string, lookup: LocationLookup |
     let suggestions: LocationSuggestion[];
     try {
         suggestions = await suggestionsFor(lookup, parsed.locality ?? parsed.city, cache);
-    } catch {
+    } catch (error) {
+        rethrowTerminal(error);
         return unchanged('static', 'The location lookup was unavailable; searched the text as entered.');
     }
     if (parsed.locality) {
@@ -226,7 +232,7 @@ async function resolvePincode(input: string, pin: string, lookup: LocationLookup
     if (!lookup?.pincode) return failed('the PIN-code lookup is not available.');
     let post: PostOfficeLookup | null;
     try { post = parsePincodeLookup(await lookup.pincode(pin)); }
-    catch { return failed('the India Post PIN-code lookup did not answer.'); }
+    catch (error) { rethrowTerminal(error); return failed('the India Post PIN-code lookup did not answer.'); }
     if (!post) return failed('India Post does not list this PIN code.');
     const city = post.district ? districtCity(post.district) : null;
     for (const office of post.offices.slice(0, 3)) {
@@ -236,14 +242,14 @@ async function resolvePincode(input: string, pin: string, lookup: LocationLookup
             if (chosen?.locality) {
                 return { input, searchText: searchTextFor(chosen), method: 'pincode', note: `PIN code ${pin} is ${chosen.locality}, ${chosen.city}.` };
             }
-        } catch { break; }
+        } catch (error) { rethrowTerminal(error); break; }
     }
     if (city) return { input, searchText: city, method: 'pincode', note: `PIN code ${pin} is in ${post.district}; searched ${city}.` };
     if (post.district) {
         try {
             const chosen = chooseMagicLocation(post.district, null, await suggestionsFor(lookup, post.district, cache));
             if (chosen) return { input, searchText: searchTextFor(chosen), method: 'pincode', note: `PIN code ${pin} is in ${post.district}.` };
-        } catch { /* fall through */ }
+        } catch (error) { rethrowTerminal(error); /* fall through */ }
     }
     return failed(`its district${post.district ? ` (${post.district})` : ''} is not a MagicBricks city.`);
 }

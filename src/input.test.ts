@@ -127,7 +127,7 @@ test('rejects invalid or conflicting starting pages before requesting the source
     }
 });
 
-test('cleans cities, clamps limits, and completes partial proxy input', () => {
+test('cleans cities, clamps limits, and preserves country-only proxy input', () => {
     const input = normalizeInput({
         source: 'both',
         transactionType: 'rent',
@@ -144,7 +144,6 @@ test('cleans cities, clamps limits, and completes partial proxy input', () => {
     assert.equal(input.maxPrice, 90_000);
     assert.deepEqual(input.proxyConfiguration, {
         useApifyProxy: true,
-        apifyProxyGroups: ['RESIDENTIAL'],
         apifyProxyCountry: 'IN',
     });
 });
@@ -160,19 +159,14 @@ test('preserves explicit proxy-off input', () => {
     assert.deepEqual(input.proxyConfiguration, { useApifyProxy: false });
 });
 
-test('an empty custom-proxy editor list does not bypass the recommended Apify route', async () => {
+test('an empty custom-proxy editor list preserves the selected automatic Apify route', async () => {
     for (const configuration of [{ useApifyProxy: true, proxyUrls: [] }]) {
         const normalized = normalizeInput({ proxyConfiguration: configuration }).proxyConfiguration!;
-        assert.deepEqual(normalized, {
-            useApifyProxy: true,
-            apifyProxyGroups: ['RESIDENTIAL'],
-            apifyProxyCountry: 'IN',
-        });
+        assert.deepEqual(normalized, { useApifyProxy: true });
         // Construction/URL generation only; no initialization or proxy traffic.
         const proxy = new ProxyConfiguration({ ...normalized, password: 'offline-test' });
         const username = new URL((await proxy.newUrl())!).username;
-        assert.match(username, /groups-RESIDENTIAL/);
-        assert.match(username, /country-IN/);
+        assert.doesNotMatch(username, /groups-RESIDENTIAL|country-IN/);
     }
     assert.deepEqual(normalizeInput({ proxyConfiguration: {
         useApifyProxy: false, proxyUrls: [],
@@ -189,10 +183,14 @@ test('a datacenter proxy choice keeps its own country instead of India, which ha
     assert.doesNotMatch(username, /country-/);
     assert.deepEqual(normalizeInput({ proxyConfiguration: { useApifyProxy: true, apifyProxyGroups: ['BUYPROXIES94952'], apifyProxyCountry: 'US' } })
         .proxyConfiguration, { useApifyProxy: true, apifyProxyGroups: ['BUYPROXIES94952'], apifyProxyCountry: 'US' });
-    // Automatic (no groups) and Residential without a country keep the recommended route.
-    for (const configuration of [{ useApifyProxy: true }, { useApifyProxy: true, apifyProxyGroups: [] }, { useApifyProxy: true, apifyProxyGroups: ['RESIDENTIAL'] }]) {
-        assert.deepEqual(normalizeInput({ proxyConfiguration: configuration }).proxyConfiguration,
-            { useApifyProxy: true, apifyProxyGroups: ['RESIDENTIAL'], apifyProxyCountry: 'IN' }, JSON.stringify(configuration));
+    // Explicit automatic and global Residential are not silently changed to India.
+    for (const configuration of [{ useApifyProxy: true }, { useApifyProxy: true, apifyProxyGroups: [] }, { useApifyProxy: true, apifyProxyGroups: ['RESIDENTIAL'] },
+        { useApifyProxy: true, apifyProxyCountry: 'US' }]) {
+        const normalized = normalizeInput({ proxyConfiguration: configuration }).proxyConfiguration!;
+        assert.deepEqual(normalized, configuration, JSON.stringify(configuration));
+        const username = new URL((await new ProxyConfiguration({ ...normalized, password: 'offline-test' }).newUrl())!).username;
+        if (!('apifyProxyGroups' in configuration) || !configuration.apifyProxyGroups?.length) assert.doesNotMatch(username, /groups-RESIDENTIAL/);
+        assert.doesNotMatch(username, /country-IN/);
     }
     assert.deepEqual(normalizeInput({ proxyConfiguration: { useApifyProxy: true, apifyProxyGroups: ['RESIDENTIAL'], apifyProxyCountry: 'US' } })
         .proxyConfiguration, { useApifyProxy: true, apifyProxyGroups: ['RESIDENTIAL'], apifyProxyCountry: 'US' });

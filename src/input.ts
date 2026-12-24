@@ -230,7 +230,7 @@ function normalizeMoneyFilter(value: unknown, field: string): number | null {
 }
 
 function normalizeProxyConfiguration(input: Record<string, unknown> | undefined): Record<string, unknown> {
-    if (!input) return { ...DEFAULT_PROXY };
+    if (input === undefined) return { ...DEFAULT_PROXY, apifyProxyGroups: ['RESIDENTIAL'] };
     const configuration = { ...input };
     if (configuration.useApifyProxy !== undefined && typeof configuration.useApifyProxy !== 'boolean') {
         invalidInput('proxyConfiguration.useApifyProxy must be true or false.');
@@ -259,18 +259,9 @@ function normalizeProxyConfiguration(input: Record<string, unknown> | undefined)
         }
     }
     if (configuration.useApifyProxy === false) return configuration;
-    const groups = requestedApifyGroups(configuration);
-    const hasCountry = configuration.apifyProxyCountry !== undefined || configuration.countryCode !== undefined;
-    if (groups.length === 0) {
-        // Automatic or unset. Apify's automatic pool is datacenter, which both
-        // portals reject with HTTP 403 (verified 11 Dec 2026), so keep Residential.
-        return { ...configuration, useApifyProxy: true, apifyProxyGroups: ['RESIDENTIAL'],
-            apifyProxyCountry: hasCountry ? configuration.apifyProxyCountry ?? configuration.countryCode : 'IN' };
-    }
-    // India is added only for Residential. A datacenter group with country IN
-    // has no IPs: Apify Proxy cancels every request (verified 11 Dec 2026).
-    return { ...configuration, useApifyProxy: true,
-        ...(!hasCountry && groups.some(group => group.toUpperCase() === 'RESIDENTIAL') ? { apifyProxyCountry: 'IN' } : {}) };
+    // An explicit automatic pool, group, and country belong to the caller.
+    // Residential India is a default solely when proxyConfiguration is omitted.
+    return { ...configuration, useApifyProxy: true };
 }
 
 /** The proxy groups the SDK will use: non-empty legacy `groups` take precedence. */
@@ -328,8 +319,8 @@ export function normalizeInput(input: ActorInput | null): NormalizedInput {
     if (input?.monitorStoreName !== undefined && input.monitorStoreName !== null && typeof input.monitorStoreName !== 'string') {
         invalidInput('monitorStoreName must be a text name, or omitted to disable monitoring.');
     }
-    if (input?.proxyConfiguration !== undefined && input.proxyConfiguration !== null
-        && (typeof input.proxyConfiguration !== 'object' || Array.isArray(input.proxyConfiguration))) {
+    if (input?.proxyConfiguration !== undefined
+        && (input.proxyConfiguration === null || typeof input.proxyConfiguration !== 'object' || Array.isArray(input.proxyConfiguration))) {
         invalidInput('proxyConfiguration must be a proxy configuration object.');
     }
     const notes: string[] = [];
